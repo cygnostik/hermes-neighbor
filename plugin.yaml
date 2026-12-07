@@ -1,11 +1,19 @@
-name: neighbor
-version: "1.0.0"
+name: palimpsest
+label: Palimpsest
+version: "2.0.0"
 manifest_version: 2
 api_version: 1
 requires_hermes: ">=0.23.2"
-description: Look nearby. Build on what's there. One gentle read-neighbors nudge before additive notes, memories and skills.
+description: Overwrite in place, never pile on. One local consolidation nudge when edits or new notes, bootstraps, memories, and skills restate existing rules.
 author: "cygnostik"
 license: MIT
+homepage: "https://github.com/cygnostik/hermes-neighbor"
+tags:
+  - hooks
+  - memory
+  - consolidation
+  - notes
+  - skills
 provides_tools: []
 provides_hooks:
   - pre_llm_call
@@ -18,9 +26,9 @@ config_schema:
     label: Posture
     choices: ["nudge", "observe", "off"]
     default: nudge
-    description: 'nudge: one read-first pause; observe: RAM counters only; off: no work or cue.'
+    description: 'nudge: one targeted update-in-place pause; observe: RAM counters only; off: no work or cue.'
   workspace:
     type: str
     label: Workspace
     default: ''
-    description: Optional absolute workspace for relative paths. Unknown relative gateway paths pass silently.
+    description: Optional absolute workspace for relative paths when session metadata omits cwd.

@@ -1,24 +1,31 @@
-# Neighbor for Hermes
+# Palimpsest for Hermes
 
-![Neighbor for Hermes: Look nearby. Build on what’s there. Two illustrated notes are connected within a quiet instrument dial.](docs/media/readme-hero.png)
+![Palimpsest for Hermes: Overwrite in place, never pile on. Stacked obsidian memory plates route drifted duplicate traces upward into one locked cyan canonical line.](docs/media/readme-hero.png)
 
-**Look nearby. Build on what’s there.**
+**Overwrite in place. Never an append-only graveyard.**
 
-Your agent is about to create a note. A related note is already nearby, unread. Neighbor gives the agent a quiet reminder to look before creating another copy. If nothing relevant matches—or you asked for something separate—it should get out of the way.
+Agents rarely lose a rule because they cannot search; they break evolving systems by **remembering each revision as if it were brand new**—appending reworded rules to the bottom of `MEMORY.md`, `AGENTS.md`, `SOUL.md`, `SKILL.md`, or a runbook while the superseded version stays buried and active, or spawning `runbook-v2.md` beside an unread neighbor.
 
-Neighbor encourages a simple habit: **read what exists, update it when appropriate, and create something new when the task needs it.** It is not an approval workflow, an automatic merge tool, or a security boundary.
+**Palimpsest** (formerly *Neighbor*) intercepts additive writes inside the Hermes tool loop and points the agent at the exact existing entry or line range to supersede in place. When nothing overlaps—or when the edit already replaces the old rule—it stays completely silent.
 
-## How it works
+## What Palimpsest covers
 
-Neighbor checks narrowly scoped new documentation, note, memory, and skill writes for meaningful overlap with material the agent has not read. With `nudge` enabled, a match returns a short in-loop message naming related paths. The attempted call is **blocked once**, not sent to a person for approval. The agent may read and update the existing material, or retry its original call.
+Palimpsest hooks `pre_llm_call`, `pre_tool_call`, and `post_tool_call` across all persistent knowledge write surfaces in Hermes:
 
-- **Silence when there is no match.** No matching unread neighbor means no nudge. A lexical match is a suggestion, not proof that two items mean the same thing.
-- **Your intent comes first.** A request for a named file or skill, or for a new, separate, standalone, snapshot, or backup artifact, passes through and stays sticky across follow-up turns such as “continue.” Recognition is heuristic and cannot understand every implication.
-- **One nudge, not a wall.** The same target never triggers repeated pauses. For new documents, Neighbor also limits nudges to one per directory per session, so renaming a proposed file does not produce a loop. That deliberately means other relevant items in that directory pass without a reminder.
-- **Parallel-friendly.** Neighbor credits a `read_file` or `skill_view` when it is requested so a same-turn read and write need not wait on the read's completion. This is optimistic: a requested read can fail or may not finish before the write, so credit is not proof the content was successfully read.
-- **Light and local.** Bounded lexical matching and RAM-only session state — no extra model call, network service, or disk sidecar. Restarting or losing session state resets remembered nudges and intent.
+- **Intra-file & whole-file additive appends (`patch` & `write_file`):** Inspects both `patch` shapes (`old_string`/`new_string` find-and-replace and V4A `*** Begin Patch` diffs) plus `write_file` rewrites on existing Markdown, text, and instruction files. Pure appends are checked against untouched sections across the full file (up to 64 KB) even if the file was read earlier in the session.
+- **Zero friction on real in-place updates:** If a `patch`, `write_file`, `memory` batch (`patch`/`remove`), or `skill_manage` edit already modifies or replaces an overlapping span, Palimpsest recognizes it as an in-place revision and passes immediately.
+- **Bootstrap & memory ring (`memory`, `SOUL.md`, `AGENTS.md`, `CLAUDE.md`, `HERMES.md`, `.cursorrules`, `.cursor/rules/*.mdc`):** Checks both batch `operations` and legacy single-op `memory` calls (`content` and `new_text`) against all `§`-delimited entries in the target store and active profile/workspace bootstrap files, without falsely colliding ordinary `docs/` files against root project instructions.
+- **Skills & references (`skill_manage`):** Checks new skill creation, new `references/` or `templates/` documents, and additive `patch`/`edit` appends onto existing `SKILL.md` files (both batch and flat call shapes).
+- **Net-new sibling notes (`write_file` & V4A `Add File`):** Checks net-new documentation and runbook files against unread sibling documents in the same directory.
 
-For example, if an agent proposes `notes/release-checklist-v2.md` while an unread, substantially related `notes/release-checklist.md` exists, Neighbor may name the existing checklist. The reminder does not authorize overwriting it. If you explicitly ask for the new file, the intended behavior is to let it through.
+## Catching reworded rules across phrasing drift
+
+Simple surface-word overlap catches `foo-v2.md` copy-pastes while missing paraphrased rules where the action or wording changed on the same subject. Palimpsest combines deterministic local signals in pure Python stdlib (zero extra LLM calls, embeddings, or dependencies):
+
+1. **Section & heading inheritance:** Splits files up to 64 KB into Markdown heading sections, sub-bullets, and `§` memory entries with 1-based line numbers—inheriting parent heading anchors onto child bullets (so `- Restart after config edits` under `## Sheer Daemon` still carries `Sheer`).
+2. **Morphology, abbreviations, and synonym bridges:** Normalizes inflections (`configure`/`configuring`/`configurations`/`cfg`/`settings`), duration/size units (`10 seconds` ↔ `30s`), and domain synonym clusters (`restart`/`reload`/`bounce`, `npm`/`pnpm`/`yarn`, `tls`/`ssl`/`cert`, `concise`/`brief`, `rollback`/`revert`/`downgrade`) with strict non-double-counting so single shared ecosystem words (`Docker signing` vs `Docker cache`) never trigger false positives.
+3. **Anchor weighting & targeted pointers:** Weights code identifiers, backticked symbols, filenames, and proper nouns higher, returning exact line ranges (`lines 14-18`, `entry #2`) and matched terms from the agent's own proposal—never echoing raw text from untrusted files on disk.
+4. **Scoped user overrides:** Explicit requests for a named new file/skill, or for a separate/standalone/snapshot/backup artifact (or `"keep both"` / `"do not overwrite"`), pass without scanning, stay sticky across `"continue"` follow-ups, and reset automatically when a later turn moves to an unrelated task—while normal `"remember this"` or `"add a note"` prompts still consolidate properly.
 
 ## Install and configure
 
@@ -26,46 +33,29 @@ For example, if an agent proposes `notes/release-checklist-v2.md` while an unrea
 hermes plugins install https://github.com/cygnostik/hermes-neighbor --ref <40-character-commit> --enable
 ```
 
-Use the same named profile if applicable, and start a fresh session after enabling if prompt sections are cached. Configure Neighbor in Hermes Desktop's plugin settings or `config.yaml`:
+Start a fresh session after enabling if system-prompt sections are cached. Configure Palimpsest in Hermes Desktop's plugin settings or `config.yaml`:
 
 | Setting | Behavior |
 | --- | --- |
-| `posture` | `nudge` (default): pause a qualifying call once and tell the agent what to read. `observe`: do not block; count potential matches in bounded RAM only. `off`: disable hook work and prompt cue. |
-| `workspace` | Optional absolute workspace path used to resolve relative `write_file` paths when a gateway adapter supplies no session working directory. Unknown relative gateway paths pass silently. |
+| `posture` | `nudge` (default): pause a qualifying additive call once with exact target paths and line ranges. `observe`: never block; record bounded match counters and recent match metadata in RAM. `off`: disable hook work and prompt cue. |
+| `workspace` | Optional absolute workspace path for relative file paths when a gateway adapter supplies neither session `cwd` metadata nor a system-prompt working directory header. Unknown relative gateway paths pass silently. |
 
-To stop it, disable the plugin in the same profile with `hermes plugins disable neighbor`. Requires Hermes `>=0.23.2`.
+To disable in the active profile: `hermes plugins disable palimpsest`. Requires Hermes `>=0.23.2`.
 
 ## Verification and performance
 
-- **Test & stress suite:** 79 stdlib unit and Hermes host-contract tests passing on Python 3.9 and Python 3.14 (`PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v` in ~0.13s), 1,540 stress executions across 20 runs with zero errors, and `hermes plugins doctor` / `hermes plugins validate` verification (`0 tools, 3 hooks`).
-- **Sub-millisecond callback latency:** `0.33 ms` median / `0.53 ms` p95 / `<0.60 ms` max on representative local directory and 2 KB header scans (Python 3.14, Apple Silicon), bounded by a single-flight 3 ms worker wait and a 20 ms callback ceiling.
-- **Prompt, token, and write-path efficiency:**
-  - **46-byte (~12-token) prompt cue** instead of large instruction blocks that decay across compactions.
-  - **Zero extra model calls or disk sidecars:** avoids the ~2x write-path latency and inference overhead of per-write LLM reconciliation passes while preventing duplicate notes, redundant skills, and contradictory memory entries from polluting future `search_files` hits and context windows.
+- **Cross-platform test & stress suite:** 95 stdlib unit, paraphrase-variation, bootstrap-ring, V4A-diff, and Hermes host-contract tests passing on Windows and POSIX (`PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests -v` in ~0.66s), 2,800 concurrent multi-threaded hook calls with zero errors, and full `hermes plugins validate` verification (`security scan: safe`, `plugins.isolation: host`).
+- **Low-latency bounded probe:** ~`1.26 ms` median / ~`2.10 ms` p95 local callback latency across 24-file scans, backed by a single-flight `50 ms` worker wait (tolerant of cold disks) inside an `85 ms` outer callback ceiling.
+- **Compact prompt footprint:** 2-line, 99-byte (~18-token) system-prompt cue with zero extra inference calls, network requests, or disk sidecars.
 
-## Scope, timing, and limitations
+## Scope, safety, and limitations
 
-The intended scope is net-new Markdown/text documentation and notes, overlapping memory additions, skill creation, and new skill references. Existing file safety checks and other plugins still apply. Neighbor does not scan the whole machine, decide semantic equivalence, merge or delete content, or guarantee that duplicate material will be caught. Existing code, tests, fixtures, and scratch work are intended to stay outside its default scope. Matching and override recognition can miss things or occasionally suggest unrelated material.
+Palimpsest is an in-loop consolidation reminder, **not** a human approval gate, an automatic merge engine, or a security boundary.
 
-The prototype uses a single-flight filesystem probe with no queue: the calling hook waits **at most a requested 3 ms** for the probe, within a **20 ms internal deadline**. Late results are discarded; busy, ambiguous, unsupported, or failed cases are intended to pass through. A blocked OS filesystem operation can occupy the one worker and make subsequent checks pass. These are implementation budgets, **not a hard real-time guarantee or a measured latency result**: scheduler delays and filesystem behavior vary. Stress results, thread safety, fail-open behavior, multi-profile isolation, and the final host integration must be independently verified on the candidate revision.
-
-Session records and diagnostic counters are bounded in RAM. Saturation is intended to fail open rather than forget an earlier nudge. Only trustworthy, distinguishable session/profile context should be used; unknown context should pass rather than share another session’s state. Read tracking is limited to tool events visible to Neighbor and does not establish that the agent understood the contents.
-
-## Why update first?
-
-The project’s source inspection reports an asymmetry in Hermes: `write_file` protects existing files with a full-read check before overwrite, while a nonexistent path bypasses that particular stale-overwrite check. Some skill edits and memory patches also have more guard friction than creation or addition. Those checks protect existing material; they do not prove why a model creates duplicates. Neighbor’s hypothesis is that a targeted reminder can make updating easier to consider without weakening those protections. [1]
-
-Project instruction files provide useful context, while deterministic hooks are a separate mechanism. Neighbor pairs a short prompt cue with a narrowly scoped hook rather than relying on instructions alone. [2, 3]
-
-### Evidence and design choices
-
-1. **Write-guard asymmetry.** Inspection of Hermes `tools/file_tools_write_guards.py` (`_stale_overwrite_blocker`), `tools/memory_tool_store.py`, and `jev-curator`'s `guard.py` shows existing-file overwrites require a full prior read while net-new paths pass that stale-overwrite check. External hooks and memory claims verified via Lenz check `902ce935` ([report 1](https://lenz.io/c/d70e8648), [report 2](https://lenz.io/c/595fad0d)).
-2. **Instructions and hooks.** Anthropic describes [project memory and instruction files](https://code.claude.com/docs/en/memory) and separately documents [hooks](https://code.claude.com/docs/en/hooks). Context instructions and deterministic hook actions serve different purposes.
-3. **Hermes in-loop hooks.** [PR #9377](https://github.com/NousResearch/hermes-agent/pull/9377), merged 14 April 2026, describes returning a block as a tool result to the agent. See [Hermes event hooks](https://hermes-agent.nousresearch.com/docs/user-guide/features/hooks), [write-gate](https://hermes-agent.nousresearch.com/marketplace/write-gate), and [memory-shield](https://hermes-agent.nousresearch.com/docs/plugins/memory-shield). Neighbor's one-time read-first purpose is different from those examples’ policies.
-4. **Memory and latency tradeoffs.** The [2025 Mem0 paper](https://arxiv.org/abs/2504.19413) describes memory reconciliation. The [Mem0 Python SDK v2.0.0 release](https://github.com/mem0ai/mem0/releases/tag/v2.0.0), 16 April 2026, reports roughly half the latency for single-pass ADD-only extraction, with exact hash deduplication and retrieval ranking rather than a separate UPDATE/DELETE pass; see also [Mem0’s algorithm discussion](https://mem0.ai/blog/mem0-the-token-efficient-memory-algorithm). Loss of write-time reconciliation creates a possible duplicate/contradiction tradeoff—not a measured drift rate, nor a claim that Mem0 has no deduplication. Its vendor-reported latency is not a Neighbor benchmark.
-5. **Layered retrieval.** [Graphiti’s search documentation](https://help.getzep.com/graphiti/graphiti/searching) and [Zep’s search explanation](https://getzep.com/blog/how-do-you-search-a-knowledge-graph) describe full-text, semantic and graph signals. Neighbor's lexical checks are a small, different approach inspired by combining signals—not Graphiti, semantic search, or equivalent retrieval.
-6. **Avoiding sidecar notes.** [look-before-you-code](https://github.com/KemalG-u/look-before-you-code) describes a fail-open code gate using `.prior-art/` Markdown notes and a default 30-line threshold. Neighbor instead aims to keep its state in RAM and consider in-scope new documents regardless of length. The tools address different scopes.
+- **One nudge, never a loop:** Each target/turn ceiling pauses at most once inside the agent loop; an intentional unchanged retry proceeds without blocking again, while distinct topics on later turns remain protected.
+- **Read-only & fail-open:** Opens local regular files read-only (`O_RDONLY | O_NOFOLLOW`), rejects symlinks and NTFS reparse points across ancestors, bounds session/target/read records in RAM without LRU eviction, and fails open on errors, overload, ambiguity, or filesystem stalls.
+- **Heuristic matching:** Deterministic lexical and concept-cluster scoring catches common paraphrases and rule revisions across wording changes, but cannot prove semantic equivalence or catch every arbitrarily indirect restatement.
 
 ## Catalog description
 
-A gentle, local read-first reminder when a new note, memory, or skill overlaps something nearby. One in-loop nudge points the agent to unread material; an intentional retry continues. `nudge` is the default, with `observe` and `off` options. Disclosure: a nudge blocks that one attempted tool call inside the agent loop—not a human approval dialog—and relies on bounded, heuristic local matching and RAM-only session state. It does not merge files or guarantee duplicate detection.
+Overwrite in place, never pile on. One local consolidation reminder when an additive edit or new note, bootstrap instruction, memory, or skill restates an existing rule in different words. Hooks `patch` (replace and V4A), `write_file`, `memory` (batch and single-op), and `skill_manage` to locate matching entries or sections up to 64 KB and return exact 1-based line ranges so the agent updates the canonical rule in place instead of leaving stale versions buried; genuine in-place replacements and explicit separate-file requests pass straight through. `nudge` is the default posture, with `observe` and `off` options. Disclosure — no network calls, no extra model calls, no shell commands, no subprocesses, no credentials, no disk sidecars, and no telemetry; uses bounded read-only local directory and 64 KB section probes on one unqueued daemon worker (`50 ms` wait, `85 ms` ceiling) with bounded RAM-only session state; blocks at most once per target/match scope inside the agent loop (never a human approval dialog) and never copies raw untrusted file text into hook messages; fails open on any error, ambiguity, or timeout; does not merge files automatically or act as a security boundary.
