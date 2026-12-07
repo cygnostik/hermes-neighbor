@@ -1,0 +1,24 @@
+# Python and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# Local environments and secrets
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+
+# Disposable, project-contained qualification fixtures
+tests/.fixture-*/
+tests/.doctor-candidate-*/
+tests/hermes-plugin-doctor-*/
+
+# Editor / OS metadata
+.DS_Store
+.idea/
+.vscode/
