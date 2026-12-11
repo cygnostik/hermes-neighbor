@@ -1,10 +1,10 @@
 name: palimpsest
 label: Palimpsest
-version: "2.1.0"
+version: "2.2.0"
 manifest_version: 2
 api_version: 1
 requires_hermes: ">=0.23.2"
-description: Help Hermes update an existing rule when it changes. Find repeated instructions in memory, notes and skills with /palimpsest review.
+description: Help Hermes update existing rules. Find repeats and possible conflicts locally or schedule a review for rules phrased differently.
 author: "cygnostik"
 license: MIT
 homepage: "https://github.com/cygnostik/hermes-neighbor"
@@ -29,14 +29,25 @@ config_schema:
     label: When rules overlap
     choices: ["nudge", "observe", "off"]
     default: nudge
-    description: 'Choose nudge to point Hermes to the existing rule, observe to count matches silently, or off to stop checks.'
+    description: 'Choose nudge to point Hermes to the existing rule, observe to count matches silently, or off to stop live and scheduled checks.'
   automatic:
     type: bool
     label: Automatically update clear memory settings
     default: false
     description: 'In nudge mode, let Hermes update a named setting when you directly request a new value. It can combine copies that differ only in formatting. Hermes permissions still apply.'
+  bootstrap:
+    type: bool
+    label: Check startup instructions for conflicts
+    default: true
+    description: Include bootstrap files such as SOUL.md and AGENTS.md in live checks and reviews. Look for possible conflicts, including opposite instructions or different values. No automatic edits to these files.
+  semantic_review:
+    type: str
+    label: Review rules by meaning
+    choices: ["off", "manual", "weekly", "daily"]
+    default: "off"
+    description: 'Choose manual for /palimpsest deep, or weekly or daily to add idle reviews. Reviews may send excerpts to your configured model provider and use tokens. See /palimpsest results. No rules are changed.'
   workspace:
     type: str
     label: Project folder (optional)
     default: ''
-    description: Leave blank to use the session folder. If Hermes cannot identify it, enter the full path on the machine running Hermes.
+    description: Scheduled reviews check only your profile unless you enter a full project path here. Live checks use the session folder when available.

@@ -10,6 +10,8 @@ import stat
 import threading
 import time
 
+from .conflict import conflict_keys, conflict_reason
+
 
 _TIME_LIMIT = 2.0
 _MAX_PASSAGES = 1024
@@ -22,6 +24,8 @@ _review_lock = threading.Lock()
 def _instructions(api, probe, home, workspace):
     for name in ("MEMORY.md", "USER.md"):
         yield home / "memories" / name, home, "memory"
+    if not probe.bootstrap:
+        return
     for name in api.HOME_BOOTSTRAPS:
         yield home / name, home, "profile"
     if workspace and probe.safe(str(workspace)):
@@ -44,6 +48,7 @@ def _documents(api, probe, workspace):
         folders.append(sorted(
             Path(entry.path) for entry in entries
             if not entry.name.startswith(".") and Path(entry.name).suffix.casefold() in {".md", ".markdown", ".txt"}
+            and (probe.bootstrap or not api._is_bootstrap_path(entry.path))
         ))
     for row in zip_longest(*folders):
         for path in row:
@@ -101,11 +106,12 @@ def _passages(api, sections, kind):
         yield section, api._analyze(section.raw)
 
 
-def _scan(api, home, workspace, probe):
+def _scan(api, home, workspace, probe, collect=None):
     seen = set()
     passages = []
     by_term = defaultdict(list)
     pairs = []
+    conflicts = []
     partial = False
     files = 0
     for path, base, kind in _sources(api, probe, home, workspace):
@@ -130,7 +136,9 @@ def _scan(api, home, workspace, probe):
             partial = True
             continue
         files += 1
-        sections = api._memory_sections(body) if kind == "memory" else api._doc_sections(body, path.stem)
+        sections = (api._memory_sections(body, keep_raw=True) if kind == "memory"
+                    else api._doc_sections(body, path.stem, keep_raw=True))
+        cut_line = len(body.splitlines()) if info.st_size > api.HEADER_BYTES else None
         if info.st_size > api.HEADER_BYTES or (kind != "memory" and len(sections) >= api.MAX_SECTIONS):
             partial = True
         secondary = kind in {"skill", "document"}
@@ -139,10 +147,18 @@ def _scan(api, home, workspace, probe):
                     or (secondary and index >= _PASSAGES_PER_SECONDARY_FILE)):
                 partial = True
                 break
-            terms = topic.stems | topic.concepts
-            if len(terms) < 2:
+            if cut_line is not None and section.end_line >= cut_line:
                 continue
             here = _location(path, base, kind, section)
+            heading = "" if kind == "memory" or section.label == path.stem else section.label
+            if collect is not None:
+                # Compare meaning even where the lexical index has no shared terms.
+                passages.append((here, kind, heading, section.raw))
+                continue
+            keys = conflict_keys(section.raw)
+            terms = topic.stems | topic.concepts | keys
+            if not terms:
+                continue
             # Shortlist passages before computing the more expensive overlap.
             candidates = set()
             for term in terms:
@@ -153,7 +169,19 @@ def _scan(api, home, workspace, probe):
                 if not probe.alive():
                     partial = True
                     break
-                previous, other, other_kind = passages[i]
+                previous, other, other_kind, other_heading, raw, other_keys = passages[i]
+                if (keys and not keys.isdisjoint(other_keys)
+                        and (not heading or not other_heading or heading.casefold() == other_heading.casefold())):
+                    reason = conflict_reason(raw, section.raw)
+                    if reason:
+                        if len(conflicts) <= _MAX_PAIRS:
+                            conflicts.append((previous, here, reason))
+                        continue
+                if keys and section.raw.casefold() == raw.casefold() and kind != "skill" and other_kind != "skill":
+                    best = (1.0, previous, here)
+                    continue
+                if len(terms) < 2 and not keys:
+                    continue
                 score, matched = api._match_score(topic, other)
                 # Shared templates and boilerplate are common across skills.
                 if "skill" in (kind, other_kind):
@@ -167,27 +195,35 @@ def _scan(api, home, workspace, probe):
                 # A large set of skills with common scaffolding should never
                 # push a profile or project rule out of the preview.
                 pairs.append((not secondary, *best))
-            passages.append((here, topic, kind))
+            passages.append((here, topic, kind, heading, section.raw, keys))
     partial = partial or probe.entries >= api.MAX_ENTRIES or not probe.alive()
+    if collect is not None:
+        collect.update(passages=passages, partial=partial, files=files)
+        return "Ready"
     scope = "this profile and project" if workspace else "this profile"
     noun = "file" if files == 1 else "files"
     lines = [f"Checked {files} {noun} in {scope}. No files changed."]
-    if pairs:
+    if conflicts:
+        lines.append("Possible conflicts. Check which rule applies before editing.")
+        for first, second, reason in conflicts[:_MAX_PAIRS]:
+            lines.append(f"- {first} and {second} ({reason})")
+    remaining = max(0, _MAX_PAIRS - len(conflicts))
+    if pairs and remaining:
         lines.append("Compare these possible repeats. Keep separate rules when their scope differs.")
-        for _, _, first, second in sorted(pairs, reverse=True)[:_MAX_PAIRS]:
+        for _, _, first, second in sorted(pairs, reverse=True)[:remaining]:
             lines.append(f"- {first} and {second}")
-        if len(pairs) > _MAX_PAIRS:
-            lines.append(f"Showing {_MAX_PAIRS} matches, with memory and instructions first.")
-    elif files:
+    if len(pairs) + len(conflicts) > _MAX_PAIRS:
+        lines.append(f"Showing {_MAX_PAIRS} matches, with conflicts first.")
+    if files and not (conflicts or pairs):
         lines.append("No likely repeats found in the passages checked.")
-    else:
+    elif not files:
         lines.append("No readable memory, instruction, skill, or project files found.")
     if partial:
         lines.append("Partial review. Some files or passages were unavailable or exceeded the scan limits.")
     return "\n".join(lines)
 
 
-def review_existing(home, workspace=None, *, api, read_blocked=None) -> str:
+def review_existing(home, workspace=None, *, api, read_blocked=None, bootstrap=True, collect=None) -> str:
     """Return a local preview. A stalled disk cannot tie up the command loop."""
     home = api._clean_path(str(home), allow_tilde=False)
     workspace = api._clean_path(str(workspace), allow_tilde=False) if workspace else None
@@ -204,8 +240,8 @@ def review_existing(home, workspace=None, *, api, read_blocked=None) -> str:
     def run():
         try:
             root = Path(workspace) if workspace else None
-            probe = api._Probe(deadline, read_blocked=read_blocked)
-            result.append(_scan(api, Path(home), root, probe))
+            probe = api._Probe(deadline, read_blocked=read_blocked, bootstrap=bootstrap)
+            result.append(_scan(api, Path(home), root, probe, collect))
         except Exception:
             result.append("Could not finish the local review. No files changed.")
         finally:

@@ -85,6 +85,47 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("profile/memories/USER.md:1", report)
         self.assertIn("profile/SOUL.md:1", report)
 
+    def test_conflicts_across_instructions_and_within_a_single_bootstrap(self):
+        root = self.home / "SOUL.md"
+        root.write_text("Always restart the worker after deployment.", encoding="utf8")
+        (self.project / "AGENTS.md").write_text(
+            "Never restart the worker after deployment.\n\n- Worker timeout: 30s\n- Worker timeout: 60s",
+            encoding="utf8"
+        )
+        report = self.scan()
+        self.assertIn("opposite instructions", report)
+        self.assertIn("different values", report)
+        self.assertIn("profile/SOUL.md:1", report)
+        self.assertIn("project/AGENTS.md:3", report)
+        self.assertIn("project/AGENTS.md:4", report)
+        self.assertNotIn("Worker timeout", report)
+
+    def test_conflict_without_shared_keywords_and_short_repeats(self):
+        self.memory.write_text("Use YAML.\n\u00a7\nWrite files.", encoding="utf8")
+        (self.project / "AGENTS.md").write_text("Use JSON.\n\nDo not write files.", encoding="utf8")
+        report = self.scan()
+        self.assertIn("different values", report)
+        self.assertIn("opposite instructions", report)
+        (self.project / "AGENTS.md").write_text("Use YAML.", encoding="utf8")
+        self.assertIn("possible repeats", self.scan())
+
+    def test_different_environment_headings_are_not_labeled_as_conflicts(self):
+        (self.project / "AGENTS.md").write_text(
+            "## Production\nWorker timeout: 30s\n## Staging\nWorker timeout: 60s", encoding="utf8")
+        self.assertNotIn("Possible conflicts", self.scan())
+
+    def test_disabled_review_excludes_bootstraps_but_retains_memory(self):
+        self.memory.write_text(OLD + "\n\u00a7\n" + NEW, encoding="utf8")
+        (self.home / "SOUL.md").write_text(OLD, encoding="utf8")
+        (self.project / "AGENTS.md").write_text(NEW, encoding="utf8")
+        cursor = self.project / ".cursor" / "rules"
+        cursor.mkdir(parents=True)
+        (cursor / "worker.mdc").write_text(NEW, encoding="utf8")
+        with mock.patch.object(os, "open", wraps=os.open) as opened:
+            report = review.review_existing(self.home, self.project, api=plugin, bootstrap=False)
+        self.assertIn("MEMORY.md:3", report)
+        self.assertEqual([Path(call.args[0]) for call in opened.call_args_list], [self.memory])
+
     def test_ignore_other_profiles_project_parents_and_ordinary_files(self):
         self.memory.write_text(OLD, encoding="utf8")
         (self.project.parent / "AGENTS.md").write_text(NEW, encoding="utf8")
