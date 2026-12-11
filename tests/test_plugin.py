@@ -339,8 +339,8 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.write(path="notes-v2.md").get("action"), "block")
         tls_doc = self.put(self.docs / "tls-certs.md", "# Nginx TLS Certificate Rotation\nRotate Let's Encrypt certs every 60 days.")
         self.engine.before_llm(session_id="s1", user_message="Document nginx TLS certificate renewal.")
-        # Already-nudged docker-cache neighbor still does not re-nudge:
-        self.assertIsNone(self.write(path="docker-cache-v9.md", content=TOPIC))
+        # A previous turn's pause cannot suppress another revision.
+        self.assertEqual(self.write(path="docker-cache-v9.md", content=TOPIC)["action"], "block")
         # Different unread neighbor in the same directory DOES nudge on the new turn:
         res = self.write(path="tls-certs-v2.md", content="Renewing HTTPS SSL certificates for nginx every 60 days.")
         self.assertEqual(res.get("action"), "block")
@@ -610,6 +610,91 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(r2.get("action"), "block")
         self.assertIn("entry #2", r2["message"])
 
+    def test_retries_are_scoped_to_one_proposal_in_one_turn(self):
+        other = "Use pnpm for frontend package installs."
+        self.put(self.home / "memories" / "MEMORY.md", TOPIC + "\n\u00a7\n" + other)
+        ctx = {"session_id": "s1", "turn_id": "first"}
+        def add(text):
+            return self.engine.before_tool("memory", {"target": "memory", "action": "add", "content": text}, **ctx)
+        self.engine.before_llm(user_message="Revise both settings.", **ctx)
+        self.assertIn("entry #1", add(TOPIC)["message"])
+        self.engine.before_llm(user_message="Revise both settings.", **ctx)
+        self.assertIsNone(add(TOPIC))
+        self.assertIn("entry #2", add(other)["message"])
+        ctx["turn_id"] = "second"
+        self.engine.before_llm(user_message="Revise the settings again.", **ctx)
+        self.assertIn("entry #1", add(TOPIC)["message"])
+        self.engine.finalize(**ctx)
+        self.assertIsNone(add(TOPIC))
+        self.assertFalse(self.engine.turns)
+
+    def test_memory_does_not_search_project_before_finding_deep_store_entry(self):
+        entries = [f"Marker {i} is green." for i in range(89)] + [TOPIC]
+        self.put(self.home / "memories" / "MEMORY.md", "\n\u00a7\n".join(entries))
+        with mock.patch.object(plugin._Probe, "_bootstrap_ring", side_effect=AssertionError("unnecessary")):
+            self.assertIn("entry #90", self.memory()["message"])
+
+    def test_batch_checks_rules_untouched_by_other_edits(self):
+        other = "Use pnpm for frontend installs."
+        add = {"action": "add", "content": TOPIC}
+        patch = {"action": "patch", "old_text": other, "content": "Use bun for frontend installs."}
+        for edit, separator in ((patch, "\n\u00a7\n"), (patch, " "),
+                                ({"action": "remove", "old_text": other}, "\n\u00a7\n")):
+            with self.subTest(edit=edit, separator=separator):
+                self.put(self.home / "memories" / "MEMORY.md", TOPIC + separator + other)
+                self.engine.before_llm(session_id="s1", user_message="Improve both rules.")
+                self.assertIn("entry #1", self.memory(operations=[edit, add])["message"])
+
+    def test_patching_an_unrelated_entry_to_append_a_repeat_is_checked(self):
+        other = "Check the database."
+        self.put(self.home / "memories" / "MEMORY.md", TOPIC + "\n\u00a7\n" + other)
+        result = self.memory(action="patch", old_text=other, content=other + "\n" + TOPIC)
+        self.assertIn("entry #1", result["message"])
+
+    def test_automatic_setting_requires_opt_in_active_profile_and_allowed_read(self):
+        old, new = "Sheer reload timeout: 10s", "Sheer reload timeout: 30s"
+        path = self.put(self.home / "memories" / "MEMORY.md", old)
+        args = {"target": "memory", "action": "add", "content": new}
+        for settings in ({}, {"automatic": "true"}, {"automatic": True, "posture": "off"},
+                         {"automatic": True, "posture": "observe"}, {"automatic": True, "read_blocked": lambda _: "denied"}):
+            with self.subTest(settings=settings):
+                engine = self.make_engine(**settings)
+                engine.before_llm(session_id="s1", user_message=new)
+                self.assertIsNone(engine.prepare_memory("memory", args, session_id="s1"))
+        engine = self.make_engine(automatic=True)
+        engine.before_llm(session_id="s1", user_message=new)
+        self.assertIsNone(engine.prepare_memory("memory", args, session_id="s1", profile_home=str(self.docs)))
+        self.assertEqual(engine.prepare_memory("memory", args, session_id="s1")["args"]["operations"],
+                         [{"action": "patch", "old_text": old, "content": new}])
+        self.assertEqual(path.read_text(encoding="utf8"), old)
+
+    def test_review_fork_does_not_inherit_or_overwrite_live_user_intent(self):
+        origin = contextvars.ContextVar("origin", default="")
+        engine = self.make_engine(automatic=True, fork_origin=origin.get)
+        old, new = "Sheer reload timeout: 10s", "Sheer reload timeout: 30s"
+        self.put(self.home / "memories" / "MEMORY.md", old)
+        args = {"target": "memory", "action": "add", "content": new}
+        chat = {"session_id": "s1", "turn_id": "main"}
+        review = {"session_id": "s1", "turn_id": "fork"}
+        engine.before_llm(user_message=new, **chat)
+        token = origin.set("background_review")
+        try:
+            engine.before_llm(user_message="Keep both. Create a new skill.", **review)
+            self.assertIsNone(engine.prepare_memory("memory", args, **review))
+            self.assertIn("entry #1", engine.before_tool("memory", args, **review)["message"])
+        finally:
+            origin.reset(token)
+        self.assertEqual(engine.prepare_memory("memory", args, **chat)["args"]["operations"][0]["action"], "patch")
+
+    def test_readonly_prompt_mapping_and_session_cleanup(self):
+        info = types.MappingProxyType({"session_id": "local", "cwd": str(self.docs)})
+        self.engine.prompt(info)
+        self.engine.before_llm(session_id="local", user_message="Check the project.")
+        self.assertEqual(self.engine.state_for("local").cwd, str(self.docs))
+        self.engine.finalize(session_id="local")
+        self.assertNotIn("local", self.engine.session_cwds)
+        self.assertIsNone(self.engine.state_for("local"))
+
     def test_memory_legacy_flat_single_op_and_new_text_alias_are_checked(self):
         self.put(self.home / "memories" / "MEMORY.md", "Default webhook HTTP timeout is 10 seconds.")
         res = self.memory(action="add", new_text="Set webhook request deadline to 30s with retry backoff.")
@@ -854,13 +939,13 @@ class PluginTests(unittest.TestCase):
         self.assertIsNone(self.ref(relative="references/../../outside.md"))
         self.assertIsNone(self.ref(relative="assets/diagram.svg"))
 
-    def test_skill_mixed_patch_add_batch_passes(self):
+    def test_skill_mixed_batch_checks_the_new_skill(self):
         self.put(self.home / "skills" / "docker-cache" / "SKILL.md", TOPIC)
-        self.assertIsNone(
+        self.assertEqual(
             self.create(operations=[
                 {"name": "docker-cache-extra", "action": "create", "content": TOPIC},
                 {"name": "docker-cache", "action": "patch", "old_string": "old", "new_string": "new"},
-            ])
+            ])["action"], "block"
         )
 
     def test_whole_skill_batch_gets_at_most_one_pause(self):
@@ -877,6 +962,7 @@ class PluginTests(unittest.TestCase):
 
     def test_observe_is_silent_but_counts_and_records_recent_matches(self):
         engine = self.make_engine(posture="observe")
+        self.assertEqual(engine.prompt(), "")
         self.assertIsNone(self.write(engine=engine))
         self.assertEqual(engine.stats["observed"], 1)
         self.assertEqual(engine.stats["nudges"], 0)
@@ -956,11 +1042,12 @@ class PluginTests(unittest.TestCase):
         self.assertIsNone(engine.before_tool("write_file", {"path": "v3.md", "content": TOPIC}, task_id="different"))
         engine.close()
 
-    def test_session_saturation_does_not_evict_loop_records(self):
+    def test_session_saturation_keeps_recent_sessions_functional(self):
         self.assertEqual(self.write().get("action"), "block")
         for i in range(plugin.MAX_SESSIONS + 5):
             self.engine.before_llm(session_id="other-" + str(i), user_message="Improve Docker cache tuning.")
         self.assertEqual(len(self.engine.states), plugin.MAX_SESSIONS)
+        self.assertIsNotNone(self.engine.state_for("other-" + str(plugin.MAX_SESSIONS + 4)))
         self.assertIsNone(self.write())
         self.assertIsNone(
             self.engine.before_tool("write_file", {"path": "v2.md", "content": TOPIC}, session_id="never-stored")
@@ -980,7 +1067,10 @@ class PluginTests(unittest.TestCase):
         with mock.patch.object(plugin, "MAX_READS", 2):
             for filename in ("one.md", "two.md", "three.md"):
                 self.read(self.docs / filename)
-        self.assertIsNone(self.write())
+            self.assertIsNone(self.write())
+            self.engine.before_llm(session_id="s1", user_message="Update Docker cache tuning.")
+            self.read(self.docs / "four.md")
+            self.assertEqual(self.write()["action"], "block")
 
     def test_busy_state_lock_never_waits(self):
         self.engine.lock.acquire()
@@ -1099,7 +1189,7 @@ class PluginTests(unittest.TestCase):
                 top_imports.add(node.module.split(".")[0])
         self.assertLessEqual(
             top_imports,
-            {"__future__", "collections", "dataclasses", "difflib", "os", "pathlib", "re", "stat", "threading", "time", "unicodedata"},
+            {"__future__", "collections", "contextvars", "dataclasses", "difflib", "os", "pathlib", "re", "stat", "threading", "time", "unicodedata"},
         )
 
     def test_registration_uses_real_hook_contract_and_cleans_up(self):
@@ -1110,6 +1200,10 @@ class PluginTests(unittest.TestCase):
                 return default
             def register_hook(self, name, callback):
                 self.hooks[name] = callback
+            def register_command(self, name, handler, description):
+                self.command = name, handler
+            def register_middleware(self, kind, callback):
+                self.middleware = kind, callback
             def register_system_prompt_section(self, name, callback):
                 self.prompts[name] = callback
             def on_unload(self, callback):
@@ -1117,9 +1211,14 @@ class PluginTests(unittest.TestCase):
         ctx = FakeContext()
         constants = types.ModuleType("hermes_constants")
         constants.get_hermes_home = lambda: self.home
-        with mock.patch.dict(sys.modules, {"hermes_constants": constants}):
+        safety = types.ModuleType("agent.file_safety")
+        safety.get_read_block_error = mock.Mock(return_value=None)
+        with mock.patch.dict(sys.modules, {"hermes_constants": constants, "agent.file_safety": safety}):
             engine = plugin.register(ctx)
-        self.assertEqual(set(ctx.hooks), {"pre_llm_call", "pre_tool_call", "post_tool_call"})
+        safety.get_read_block_error.assert_called_once_with(str(self.home / "memories" / "MEMORY.md"))
+        self.assertEqual(set(ctx.hooks), {"pre_llm_call", "pre_tool_call", "post_tool_call", "on_session_finalize"})
+        self.assertEqual(ctx.command, ("palimpsest", engine.command))
+        self.assertEqual(ctx.middleware, ("tool_request", engine.prepare_memory))
         self.assertIn("palimpsest", ctx.prompts)
         self.assertEqual(len(ctx.cleanup), 1)
         ctx.cleanup[0]()

@@ -1,0 +1,223 @@
+"""On-demand, read-only review. Never run this scan on the tool-call path."""
+from __future__ import annotations
+
+from collections import defaultdict
+from contextvars import copy_context
+from itertools import zip_longest
+import os
+from pathlib import Path
+import stat
+import threading
+import time
+
+
+_TIME_LIMIT = 2.0
+_MAX_PASSAGES = 1024
+_MAX_PAIRS = 8
+_SKILL_SLOTS = 8
+_PASSAGES_PER_SECONDARY_FILE = 32
+_review_lock = threading.Lock()
+
+
+def _instructions(api, probe, home, workspace):
+    for name in ("MEMORY.md", "USER.md"):
+        yield home / "memories" / name, home, "memory"
+    for name in api.HOME_BOOTSTRAPS:
+        yield home / name, home, "profile"
+    if workspace and probe.safe(str(workspace)):
+        for name in api.WORKSPACE_BOOTSTRAPS:
+            yield workspace / name, workspace, "project"
+        for entry in probe.children(str(workspace / ".cursor" / "rules")):
+            if entry.name.casefold().endswith(".mdc"):
+                yield Path(entry.path), workspace, "project"
+
+
+def _documents(api, probe, workspace):
+    """Take one file per folder in rotation. Don't recurse or use the process cwd."""
+    folders = []
+    for name in ("docs", "notes", "runbooks"):
+        listing = api._Probe(probe.deadline, read_blocked=probe.read_blocked)
+        entries = listing.children(str(workspace / name))
+        # Keep a high-water mark to report a partial listing. Each folder has
+        # its own entry budget so a large docs folder can't hide the others.
+        probe.entries = max(probe.entries, listing.entries)
+        folders.append(sorted(
+            Path(entry.path) for entry in entries
+            if not entry.name.startswith(".") and Path(entry.name).suffix.casefold() in {".md", ".markdown", ".txt"}
+        ))
+    for row in zip_longest(*folders):
+        for path in row:
+            if path is not None:
+                yield path, workspace, "document"
+
+
+def _sources(api, probe, home, workspace):
+    """Prioritize instructions, giving local skills a share before scanning documents."""
+    instructions = _instructions(api, probe, home, workspace)
+    for source in instructions:
+        yield source
+        if probe.headers >= api.MAX_HEADERS - _SKILL_SLOTS:
+            break
+    listing = api._Probe(probe.deadline, read_blocked=probe.read_blocked)
+    skills = sorted(listing._resolve_skill_roots(str(home)))
+    for _, path in skills[:_SKILL_SLOTS]:
+        yield Path(path), home, "skill"
+    yield from instructions
+    probe.entries = max(probe.entries, listing.entries)
+    if workspace and workspace not in (home, workspace.parent, Path.home()) and probe.safe(str(workspace)):
+        yield from _documents(api, probe, workspace)
+    for _, path in skills[_SKILL_SLOTS:]:
+        yield Path(path), home, "skill"
+
+
+def _location(path, base, kind, section):
+    prefix = "project" if kind in {"project", "document"} else "profile"
+    relative = path.relative_to(base).as_posix()
+    name = "".join(c if c.isprintable() and c != "`" else "?" for c in relative)
+    lines = str(section.start_line)
+    if section.end_line != section.start_line:
+        lines += f"-{section.end_line}"
+    return f"`{prefix}/{name}:{lines}`"
+
+
+def _passages(api, sections, kind):
+    if kind == "memory":
+        # Hermes ignores exact repeats at load time. Removing a copy via the
+        # memory tool would remove the sole live entry.
+        seen = set()
+        for section in sections:
+            if section.raw not in seen:
+                seen.add(section.raw)
+                yield section, section.topic
+        return
+
+    for index, section in enumerate(sections):
+        if not section.raw or section.label == "frontmatter":
+            continue
+        # The live matcher returns both the parent and its nested paragraphs.
+        # Only compare leaf passages, and don't count a shared heading twice.
+        if index + 1 < len(sections) and sections[index + 1].start_line <= section.end_line:
+            continue
+        yield section, api._analyze(section.raw)
+
+
+def _scan(api, home, workspace, probe):
+    seen = set()
+    passages = []
+    by_term = defaultdict(list)
+    pairs = []
+    partial = False
+    files = 0
+    for path, base, kind in _sources(api, probe, home, workspace):
+        if not probe.alive() or probe.headers >= api.MAX_HEADERS or len(passages) >= _MAX_PASSAGES:
+            partial = True
+            break
+        key = api._path_key(str(path))
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if not probe.safe(str(path)):
+                continue
+            info = os.lstat(path)
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            body = probe.header(str(path))
+        except OSError:
+            partial = True
+            continue
+        if not body and info.st_size:
+            partial = True
+            continue
+        files += 1
+        sections = api._memory_sections(body) if kind == "memory" else api._doc_sections(body, path.stem)
+        if info.st_size > api.HEADER_BYTES or (kind != "memory" and len(sections) >= api.MAX_SECTIONS):
+            partial = True
+        secondary = kind in {"skill", "document"}
+        for index, (section, topic) in enumerate(_passages(api, sections, kind)):
+            if (not probe.alive() or len(passages) >= _MAX_PASSAGES
+                    or (secondary and index >= _PASSAGES_PER_SECONDARY_FILE)):
+                partial = True
+                break
+            terms = topic.stems | topic.concepts
+            if len(terms) < 2:
+                continue
+            here = _location(path, base, kind, section)
+            # Shortlist passages before computing the more expensive overlap.
+            candidates = set()
+            for term in terms:
+                candidates.update(by_term[term])
+                by_term[term].append(len(passages))
+            best = None
+            for i in candidates:
+                if not probe.alive():
+                    partial = True
+                    break
+                previous, other, other_kind = passages[i]
+                score, matched = api._match_score(topic, other)
+                # Shared templates and boilerplate are common across skills.
+                if "skill" in (kind, other_kind):
+                    if len(matched) < 4 or score < 0.78:
+                        continue
+                elif score < 0.55 or (len(matched) < 3 and score < 0.95):
+                    continue
+                if best is None or score > best[0]:
+                    best = (score, previous, here)
+            if best:
+                # A large set of skills with common scaffolding should never
+                # push a profile or project rule out of the preview.
+                pairs.append((not secondary, *best))
+            passages.append((here, topic, kind))
+    partial = partial or probe.entries >= api.MAX_ENTRIES or not probe.alive()
+    scope = "this profile and project" if workspace else "this profile"
+    noun = "file" if files == 1 else "files"
+    lines = [f"Checked {files} {noun} in {scope}. No files changed."]
+    if pairs:
+        lines.append("Compare these possible repeats. Keep separate rules when their scope differs.")
+        for _, _, first, second in sorted(pairs, reverse=True)[:_MAX_PAIRS]:
+            lines.append(f"- {first} and {second}")
+        if len(pairs) > _MAX_PAIRS:
+            lines.append(f"Showing {_MAX_PAIRS} matches, with memory and instructions first.")
+    elif files:
+        lines.append("No likely repeats found in the passages checked.")
+    else:
+        lines.append("No readable memory, instruction, skill, or project files found.")
+    if partial:
+        lines.append("Partial review. Some files or passages were unavailable or exceeded the scan limits.")
+    return "\n".join(lines)
+
+
+def review_existing(home, workspace=None, *, api, read_blocked=None) -> str:
+    """Return a local preview. A stalled disk cannot tie up the command loop."""
+    home = api._clean_path(str(home), allow_tilde=False)
+    workspace = api._clean_path(str(workspace), allow_tilde=False) if workspace else None
+    if not home or home.startswith(("\\\\", "//")):
+        return "A local Hermes profile is required. No files changed."
+    if workspace and workspace.startswith(("\\\\", "//")):
+        workspace = None
+    if not _review_lock.acquire(blocking=False):
+        return "A review is already running. Try again shortly."
+    result = []
+    # Leave a little time to return the partial report before the hard wait ends.
+    deadline = time.perf_counter() + _TIME_LIMIT * 0.95
+
+    def run():
+        try:
+            root = Path(workspace) if workspace else None
+            probe = api._Probe(deadline, read_blocked=read_blocked)
+            result.append(_scan(api, Path(home), root, probe))
+        except Exception:
+            result.append("Could not finish the local review. No files changed.")
+        finally:
+            _review_lock.release()
+
+    worker = threading.Thread(
+        target=copy_context().run, args=(run,), name="palimpsest-review", daemon=True
+    )
+    try:
+        worker.start()
+    except RuntimeError:
+        _review_lock.release()
+        return "Could not start the local review. No files changed."
+    worker.join(_TIME_LIMIT)
+    return result[0] if result else "Review timed out. No files changed."

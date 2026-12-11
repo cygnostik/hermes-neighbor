@@ -1,10 +1,10 @@
 name: palimpsest
 label: Palimpsest
-version: "2.0.0"
+version: "2.1.0"
 manifest_version: 2
 api_version: 1
 requires_hermes: ">=0.23.2"
-description: Overwrite in place, never pile on. One local consolidation nudge when edits or new notes, bootstraps, memories, and skills restate existing rules.
+description: Help Hermes update an existing rule when it changes. Find repeated instructions in memory, notes and skills with /palimpsest review.
 author: "cygnostik"
 license: MIT
 homepage: "https://github.com/cygnostik/hermes-neighbor"
@@ -15,20 +15,28 @@ tags:
   - notes
   - skills
 provides_tools: []
+provides_middleware:
+  - tool_request
 provides_hooks:
   - pre_llm_call
   - pre_tool_call
   - post_tool_call
+  - on_session_finalize
 python_dependencies: []
 config_schema:
   posture:
     type: str
-    label: Posture
+    label: When rules overlap
     choices: ["nudge", "observe", "off"]
     default: nudge
-    description: 'nudge: one targeted update-in-place pause; observe: RAM counters only; off: no work or cue.'
+    description: 'Choose nudge to point Hermes to the existing rule, observe to count matches silently, or off to stop checks.'
+  automatic:
+    type: bool
+    label: Automatically update clear memory settings
+    default: false
+    description: 'In nudge mode, let Hermes update a named setting when you directly request a new value. It can combine copies that differ only in formatting. Hermes permissions still apply.'
   workspace:
     type: str
-    label: Workspace
+    label: Project folder (optional)
     default: ''
-    description: Optional absolute workspace for relative paths when session metadata omits cwd.
+    description: Leave blank to use the session folder. If Hermes cannot identify it, enter the full path on the machine running Hermes.

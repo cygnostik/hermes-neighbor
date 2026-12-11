@@ -1,61 +1,57 @@
 # Palimpsest for Hermes
 
-![Palimpsest for Hermes: Overwrite in place, never pile on. Stacked obsidian memory plates route drifted duplicate traces upward into one locked cyan canonical line.](docs/media/readme-hero.png)
+**When a rule changes, help Hermes update the original.** Palimpsest checks what Hermes is about to save against existing memories, instructions, notes and skills.
 
-**Overwrite in place. Never an append-only graveyard.**
+![Palimpsest points Hermes back to an earlier rule so it can revise that rule in place.](docs/media/readme-hero.png)
 
-Agents rarely lose a rule because they cannot search; they break evolving systems by **remembering each revision as if it were brand new**—appending reworded rules to the bottom of `MEMORY.md`, `AGENTS.md`, `SOUL.md`, `SKILL.md`, or a runbook while the superseded version stays buried and active, or spawning `runbook-v2.md` beside an unread neighbor.
+Say you first tell Hermes to restart a service after every configuration change. Later, you tell it to reload instead and restart only after a binary upgrade. If Hermes tries to add a second rule, Palimpsest points it to the first one so it can keep the exception and revise the old instruction.
 
-**Palimpsest** (formerly *Neighbor*) intercepts additive writes inside the Hermes tool loop and points the agent at the exact existing entry or line range to supersede in place. When nothing overlaps—or when the edit already replaces the old rule—it stays completely silent.
+## Get started
 
-## What Palimpsest covers
-
-Palimpsest hooks `pre_llm_call`, `pre_tool_call`, and `post_tool_call` across all persistent knowledge write surfaces in Hermes:
-
-- **Intra-file & whole-file additive appends (`patch` & `write_file`):** Inspects both `patch` shapes (`old_string`/`new_string` find-and-replace and V4A `*** Begin Patch` diffs) plus `write_file` rewrites on existing Markdown, text, and instruction files. Pure appends are checked against untouched sections across the full file (up to 64 KB) even if the file was read earlier in the session.
-- **Zero friction on real in-place updates:** If a `patch`, `write_file`, `memory` batch (`patch`/`remove`), or `skill_manage` edit already modifies or replaces an overlapping span, Palimpsest recognizes it as an in-place revision and passes immediately.
-- **Bootstrap & memory ring (`memory`, `SOUL.md`, `AGENTS.md`, `CLAUDE.md`, `HERMES.md`, `.cursorrules`, `.cursor/rules/*.mdc`):** Checks both batch `operations` and legacy single-op `memory` calls (`content` and `new_text`) against all `§`-delimited entries in the target store and active profile/workspace bootstrap files, without falsely colliding ordinary `docs/` files against root project instructions.
-- **Skills & references (`skill_manage`):** Checks new skill creation, new `references/` or `templates/` documents, and additive `patch`/`edit` appends onto existing `SKILL.md` files (both batch and flat call shapes).
-- **Net-new sibling notes (`write_file` & V4A `Add File`):** Checks net-new documentation and runbook files against unread sibling documents in the same directory.
-
-## Catching reworded rules across phrasing drift
-
-Simple surface-word overlap catches `foo-v2.md` copy-pastes while missing paraphrased rules where the action or wording changed on the same subject. Palimpsest combines deterministic local signals in pure Python stdlib (zero extra LLM calls, embeddings, or dependencies):
-
-1. **Section & heading inheritance:** Splits files up to 64 KB into Markdown heading sections, sub-bullets, and `§` memory entries with 1-based line numbers—inheriting parent heading anchors onto child bullets (so `- Restart after config edits` under `## Sheer Daemon` still carries `Sheer`).
-2. **Morphology, abbreviations, and synonym bridges:** Normalizes inflections (`configure`/`configuring`/`configurations`/`cfg`/`settings`), duration/size units (`10 seconds` ↔ `30s`), and domain synonym clusters (`restart`/`reload`/`bounce`, `npm`/`pnpm`/`yarn`, `tls`/`ssl`/`cert`, `concise`/`brief`, `rollback`/`revert`/`downgrade`) with strict non-double-counting so single shared ecosystem words (`Docker signing` vs `Docker cache`) never trigger false positives.
-3. **Anchor weighting & targeted pointers:** Weights code identifiers, backticked symbols, filenames, and proper nouns higher, returning exact line ranges (`lines 14-18`, `entry #2`) and matched terms from the agent's own proposal—never echoing raw text from untrusted files on disk.
-4. **Scoped user overrides:** Explicit requests for a named new file/skill, or for a separate/standalone/snapshot/backup artifact (or `"keep both"` / `"do not overwrite"`), pass without scanning, stay sticky across `"continue"` follow-ups, and reset automatically when a later turn moves to an unrelated task—while normal `"remember this"` or `"add a note"` prompts still consolidate properly.
-
-## Install and configure
+Run this in the Hermes profile you use. It installs the latest version from this repository.
 
 ```sh
-hermes plugins install https://github.com/cygnostik/hermes-neighbor --ref <40-character-commit> --enable
+hermes plugins install cygnostik/hermes-neighbor --enable
 ```
 
-Start a fresh session after enabling if system-prompt sections are cached. Configure Palimpsest in Hermes Desktop's plugin settings or `config.yaml`:
+Start a fresh session. **Suggestions are on by default.** A likely repeat pauses the proposed write once and gives Hermes a short hint with the location. Hermes can update the existing text, skip a repeat or retry if both versions belong. You can ask it to keep both or make a separate copy.
 
-| Setting | Behavior |
-| --- | --- |
-| `posture` | `nudge` (default): pause a qualifying additive call once with exact target paths and line ranges. `observe`: never block; record bounded match counters and recent match metadata in RAM. `off`: disable hook work and prompt cue. |
-| `workspace` | Optional absolute workspace path for relative file paths when a gateway adapter supplies neither session `cwd` metadata nor a system-prompt working directory header. Unknown relative gateway paths pass silently. |
+## Check what you already have
 
-To disable in the active profile: `hermes plugins disable palimpsest`. Requires Hermes `>=0.23.2`.
+Run `/palimpsest review` in a local Hermes chat. It shows up to eight pairs of locations worth comparing in profile memory, instructions, local skills and project notes. **The review makes no changes.** You can ask Hermes to compare a pair and keep any exceptions that still apply.
 
-## Verification and performance
+The review looks for Markdown and text files directly inside the project's `docs/`, `notes/` and `runbooks/` folders. It checks up to 24 files in about two seconds. A partial report means some material could not be checked.
 
-- **Cross-platform test & stress suite:** 95 stdlib unit, paraphrase-variation, bootstrap-ring, V4A-diff, and Hermes host-contract tests passing on Windows and POSIX (`PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests -v` in ~0.66s), 2,800 concurrent multi-threaded hook calls with zero errors, and full `hermes plugins validate` verification (`security scan: safe`, `plugins.isolation: host`).
-- **Low-latency bounded probe:** ~`1.26 ms` median / ~`2.10 ms` p95 local callback latency across 24-file scans, backed by a single-flight `50 ms` worker wait (tolerant of cold disks) inside an `85 ms` outer callback ceiling.
-- **Compact prompt footprint:** 2-line, 99-byte (~18-token) system-prompt cue with zero extra inference calls, network requests, or disk sidecars.
+## Let Hermes handle routine changes
 
-## Scope, safety, and limitations
+In **Settings > Plugins > Palimpsest**, leave **When rules overlap** on **nudge**, turn on **Automatically update clear memory settings** and save. In a terminal, use `hermes plugins config palimpsest` for the same options.
 
-Palimpsest is an in-loop consolidation reminder, **not** a human approval gate, an automatic merge engine, or a security boundary.
+Turn the switch off to return to suggestions. Check the active mode with `/palimpsest`. If it still shows the previous setting, restart Hermes or the gateway. Hermes keeps its own approval rules. A background memory edit can wait in `/memory pending` for approval.
 
-- **One nudge, never a loop:** Each target/turn ceiling pauses at most once inside the agent loop; an intentional unchanged retry proceeds without blocking again, while distinct topics on later turns remain protected.
-- **Read-only & fail-open:** Opens local regular files read-only (`O_RDONLY | O_NOFOLLOW`), rejects symlinks and NTFS reparse points across ancestors, bounds session/target/read records in RAM without LRU eviction, and fails open on errors, overload, ambiguity, or filesystem stalls.
-- **Heuristic matching:** Deterministic lexical and concept-cluster scoring catches common paraphrases and rule revisions across wording changes, but cannot prove semantic equivalence or catch every arbitrarily indirect restatement.
+If memory says `Worker reload timeout: 10s` and you say "Set the Worker reload timeout to 30s," Palimpsest can turn a proposed addition into a patch. Up to four matching copies that differ only in formatting can get the same correction. Hermes collapses identical entries on reload and saves that cleanup on the next write.
 
-## Catalog description
+Automatic changes require a single proposed addition to `MEMORY.md` or `USER.md` and a direct request for the new value. Supported examples include named timeouts, retry counts, package managers and output formats. Conflicting values, exceptions and free-form instructions stay with Hermes for review. File and skill edits always use suggestions.
 
-Overwrite in place, never pile on. One local consolidation reminder when an additive edit or new note, bootstrap instruction, memory, or skill restates an existing rule in different words. Hooks `patch` (replace and V4A), `write_file`, `memory` (batch and single-op), and `skill_manage` to locate matching entries or sections up to 64 KB and return exact 1-based line ranges so the agent updates the canonical rule in place instead of leaving stale versions buried; genuine in-place replacements and explicit separate-file requests pass straight through. `nudge` is the default posture, with `observe` and `off` options. Disclosure — no network calls, no extra model calls, no shell commands, no subprocesses, no credentials, no disk sidecars, and no telemetry; uses bounded read-only local directory and 64 KB section probes on one unqueued daemon worker (`50 ms` wait, `85 ms` ceiling) with bounded RAM-only session state; blocks at most once per target/match scope inside the agent loop (never a human approval dialog) and never copies raw untrusted file text into hook messages; fails open on any error, ambiguity, or timeout; does not merge files automatically or act as a security boundary.
+## Optional settings
+
+- **observe** counts likely matches silently. Use `/palimpsest` to see totals since the plugin loaded.
+- **off** stops ongoing checks. To disable the whole plugin, run `hermes plugins disable palimpsest`.
+- **Project folder** is a fallback for sessions without a known working directory. For a remote gateway, use a full path on that server.
+
+## Update an existing installation
+
+Run `hermes plugins update palimpsest`. If Hermes says your version is pinned, copy the full 40-character commit SHA from the [tag you reviewed](https://github.com/cygnostik/hermes-neighbor/tags) and replace `<commit>` below. Hermes requires the commit SHA for `--ref`.
+
+```sh
+hermes plugins install https://github.com/cygnostik/hermes-neighbor --force --ref <commit> --enable
+```
+
+## How it works
+
+Palimpsest checks additions through `memory`, `patch`, `write_file` and `skill_manage`. It compares words, headings and common synonyms locally. It reads up to 64 KiB per file and waits up to 50 ms for each live search. It can miss an indirect paraphrase or a match late in a large folder. Busy or slow checks let the original call proceed. Shell writes and external memory providers are outside this coverage. A match can be wrong, and Hermes can retry an unchanged addition.
+
+The plugin reads the active profile’s built-in memory and instructions, local skills and nearby documents. A short-lived worker handles file reads. The plugin makes no network requests, starts no shell commands and stores no index or telemetry. Matching uses no extra model call. Acting on a suggestion can take another tool call. Automatic updates use the normal Hermes memory tool and its approval checks.
+
+Some Hermes versions log an "unknown manifest field" warning for `provides_middleware`. The plugin validator requires this declaration. The plugin still loads. Run `/palimpsest` to check its mode.
+
+Requires Hermes 0.23.2 or newer. To run the offline tests, use `python -B -m unittest discover -s tests`.

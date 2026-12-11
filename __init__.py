@@ -1,7 +1,8 @@
 """Palimpsest: one update-in-place nudge before additive rules, memories, notes, and skills.
 
-Stdlib only. No import-time I/O, persistence, network, tool dispatch, or argument
-rewriting. An unqueued, single-flight daemon runs bounded read-only probes so a
+No import-time I/O, persistence, network, or tool dispatch. Optional request
+middleware proposes native memory patches before Hermes approvals and hooks.
+An unqueued, single-flight daemon runs bounded read-only probes so a
 stalled filesystem cannot wedge subsequent tool calls.
 
 Covers both net-new sibling artifacts (write_file, V4A Add File, skill_manage create
@@ -15,7 +16,9 @@ untrusted files on disk.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from contextvars import copy_context
+from dataclasses import dataclass, field, replace
 import difflib
 import os
 from pathlib import Path
@@ -25,7 +28,7 @@ import threading
 import time
 import unicodedata
 
-CUE = "Revise existing rules, memories, and notes in place; avoid duplicate appends.\nHonor separate files."
+CUE = "Skip repeats. Revise the existing rule in place, keeping exceptions.\nKeep distinct scopes separate."
 MAX_SESSIONS = 32
 MAX_TARGETS = 128
 MAX_READS = 256
@@ -37,7 +40,7 @@ MAX_CONTENT = 65536
 MAX_ENTRIES = 64
 MAX_HEADERS = 24
 HEADER_BYTES = 65536
-MAX_SECTIONS = 48
+MAX_SECTIONS = 512
 WAIT_SECONDS = 0.050
 HOOK_SECONDS = 0.085
 
@@ -56,7 +59,7 @@ WORKSPACE_BOOTSTRAPS = (
     "HERMES.md", ".hermes.md", ".cursorrules", "BOOTSTRAP.md", "SOUL.md", "TOOLS.md",
 )
 SKIP_DIRS = frozenset({
-    ".git", ".venv", "venv", "node_modules", "vendor", "__pycache__",
+    ".git", ".venv", ".hub", "venv", "node_modules", "vendor", "__pycache__",
     "tests", "test", "fixtures", "fixture", "cache", "scratch", "tmp",
 })
 
@@ -440,7 +443,7 @@ def _path_key(path: str) -> str:
 def _clean_path(path, cwd: str | None = None, *, allow_tilde: bool = True) -> str | None:
     if not isinstance(path, str) or not path or len(path) > MAX_PATH or "\x00" in path:
         return None
-    if NT_PREFIX_RE.match(path):
+    if NT_PREFIX_RE.match(path) or path.startswith(("//", "\\\\")):
         return None
     if path == "~" or path.startswith(("~/", "~\\")):
         if not allow_tilde:
@@ -578,6 +581,8 @@ def _diff_lines(old_text: str, new_text: str) -> tuple[list[str], list[str]]:
 def _is_in_place_revision(added_lines: list[str], removed_lines: list[str]) -> bool:
     if not removed_lines or not added_lines:
         return False
+    if len(added_lines) > len(removed_lines):
+        return False  # A replacement plus a separate append still needs inspection.
     add_topic = _analyze("\n".join(added_lines[:64]))
     rem_topic = _analyze("\n".join(removed_lines[:64]))
     if not add_topic.stems or not rem_topic.stems:
@@ -651,7 +656,7 @@ def _memory_sections(body: str) -> list[Section]:
 
     sections: list[Section] = []
     entry_no = 0
-    for s_line, e_line, block in chunks[:MAX_SECTIONS]:
+    for s_line, e_line, block in chunks:
         raw = "\n".join(block).strip()
         if not raw:
             continue
@@ -697,7 +702,7 @@ def _doc_sections(body: str, title_hint: str = "", *, title_is_filename: bool = 
         if whole_topic.stems:
             sections.append(Section(s_no, e_no, h_text or "section", whole_topic, full_raw))
 
-        if len(non_empty) > 3 and len(sections) < MAX_SECTIONS:
+        if len(non_empty) > 1 and len(sections) < MAX_SECTIONS:
             para: list[tuple[int, str]] = []
             for ln_no, ln in collected:
                 is_bullet = bool(re.match(r"^\s*(?:[-*+]|\d+[.)])\s+\S", ln))
@@ -796,7 +801,9 @@ def _parse_v4a_ops(patch_text: str) -> list[tuple[str, str, list[str], list[str]
 class State:
     cwd: str | None = None
     turn_seq: int = 0
+    turn_id: str = ""
     intent: str = ""
+    user_message: str = ""
     doc_bypass: bool = False
     entry_bypass: bool = False
     bypass_topic: Topic = field(default_factory=Topic)
@@ -825,6 +832,7 @@ class Request:
     new_content: str = ""
     target_store: str = ""
     cwd: str | None = None
+    seen: frozenset = frozenset()
 
 
 @dataclass(frozen=True)
@@ -842,11 +850,7 @@ class Neighbor:
 def _pre_probe_ceilings(req: Request, turn_seq: int) -> set[tuple]:
     sigs = {req.signature}
     if req.kind == "new_doc":
-        sigs.add(("dir_turn", turn_seq, os.path.dirname(req.path_key)))
-    elif req.kind in {"append_doc", "append_skill"}:
-        sigs.add(("target_turn", turn_seq, req.path_key))
-    elif req.kind == "memory":
-        sigs.add(("mem_turn", turn_seq, req.target_store))
+        sigs.add(("dir_turn", turn_seq, os.path.dirname(req.path_key), req.topics[0].stems))
     return sigs
 
 
@@ -873,7 +877,8 @@ def _overridden(requests: list[Request], state: State) -> bool:
 class _Probe:
     """Budgeted read-only filesystem probe executed exclusively on the worker thread."""
 
-    def __init__(self, deadline: float):
+    def __init__(self, deadline: float, *, read_blocked=None):
+        self.read_blocked = read_blocked
         self.deadline = deadline
         self.entries = 0
         self.headers = 0
@@ -904,8 +909,12 @@ class _Probe:
             current = current.parent
         return False
 
-    def header(self, path: str) -> str:
-        if self.headers >= MAX_HEADERS or not self.alive() or not self.safe(path):
+    def header(self, path: str, *, complete: bool = False) -> str:
+        if self.headers >= MAX_HEADERS or not self.alive() or path.startswith(("//", "\\\\")):
+            return ""
+        if self.read_blocked and self.read_blocked(path):
+            return ""
+        if not self.safe(path):
             return ""
         self.headers += 1
         flags = (
@@ -916,14 +925,20 @@ class _Probe:
         )
         fd = os.open(path, flags)
         try:
-            if not stat.S_ISREG(os.fstat(fd).st_mode):
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or (complete and info.st_size > HEADER_BYTES):
                 return ""
-            return os.read(fd, HEADER_BYTES).decode("utf-8-sig", errors="replace")
+            data = os.read(fd, HEADER_BYTES)
+            if complete and not (len(data) == info.st_size == os.fstat(fd).st_size):
+                return ""
+            return data.decode("utf-8-sig", errors="replace")
         finally:
             os.close(fd)
 
     def children(self, directory: str) -> list:
-        if not self.alive() or not self.safe(directory):
+        if not self.alive() or directory.startswith(("//", "\\\\")):
+            return []
+        if not self.safe(directory) or (self.read_blocked and self.read_blocked(directory)):
             return []
         result = []
         try:
@@ -963,6 +978,24 @@ class _Probe:
                     best_sec = sec
                     best_terms = terms
         return best_score, best_sec, best_terms
+
+    @staticmethod
+    def _untouched_entries(sections, edited):
+        """Ignore only entries the batch actually targets, using Hermes's exact-first order."""
+        untouched = {s.start_line: s for s in sections}
+        for action, old_text in edited:
+            exact = [s for s in sections if s.raw == old_text]
+            selected = exact or [s for s in sections if old_text in s.raw]
+            if len(selected) == 1:
+                line = selected[0].start_line
+                if line not in untouched:
+                    continue
+                current = untouched.pop(line)
+                if action == "patch":
+                    rest = current.raw.replace(old_text, " ", 1).strip()
+                    if rest:
+                        untouched[line] = replace(current, raw=rest, topic=_analyze(rest))
+        return list(untouched.values())
 
     def _locate_excluded_spans(self, body: str, excluded_texts: tuple[str, ...]) -> tuple[list[tuple[int, int]], set[str]]:
         spans: list[tuple[int, int]] = []
@@ -1023,6 +1056,12 @@ class _Probe:
                         if entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.casefold() == ".mdc":
                             _push(entry.path)
         return candidates
+
+    def _memory_candidates(self, primary, home, cwd):
+        # Defer all directory work until the store itself has been checked.
+        yield primary
+        for path in self._bootstrap_ring(home, cwd, include_agent_mem=False):
+            yield path
 
     def _scan_same_file_overwrite(self, req: Request, old_body: str) -> Neighbor | None:
         if not old_body.strip() or not req.new_content.strip():
@@ -1088,6 +1127,11 @@ class _Probe:
                             skills.append((sub.name, cand))
         return skills
 
+    @staticmethod
+    def _priority(name, req):
+        # Cheap ordering only. A filename is never evidence for a nudge.
+        return len(_tokens(name) & req.topics[0].stems)
+
     def find(self, requests: list[Request], home: str) -> list[tuple[tuple, Neighbor]]:
         scored: list[tuple[float, tuple, Neighbor]] = []
         for req in requests:
@@ -1098,15 +1142,7 @@ class _Probe:
                 if req.kind == "memory":
                     primary_name = "USER.md" if req.target_store == "user" else "MEMORY.md"
                     primary_path = os.path.join(home, "memories", primary_name)
-                    candidates = [primary_path] + [
-                        p for p in self._bootstrap_ring(
-                            home, cwd,
-                            include_user_mem=(req.target_store == "user"),
-                            include_agent_mem=(req.target_store == "memory"),
-                        )
-                        if _path_key(p) != _path_key(primary_path)
-                    ]
-                    for cand in candidates:
+                    for cand in self._memory_candidates(primary_path, home, cwd):
                         if not self.alive() or not os.path.lexists(cand):
                             continue
                         try:
@@ -1117,8 +1153,12 @@ class _Probe:
                             continue
                         is_store = _path_key(cand) == _path_key(primary_path)
                         secs = _memory_sections(body) if is_store else _doc_sections(body, Path(cand).stem)
-                        score, sec, terms = self._best_section_match(req.topics, secs)
-                        if score > 0.0 and sec is not None:
+                        if is_store and req.excluded:
+                            secs = self._untouched_entries(secs, req.excluded)
+                        for topic in req.topics:
+                            score, sec, terms = self._best_section_match((topic,), secs)
+                            if not sec:
+                                continue
                             ck = _path_key(cand)
                             scored.append((
                                 score + (0.05 if is_store else 0.0),
@@ -1129,6 +1169,8 @@ class _Probe:
                                     same_file=is_store, entry_label=sec.label,
                                 ),
                             ))
+                        if scored:
+                            break  # Prefer the target store over more distant matches.
                     continue
 
                 if req.kind in {"skill", "ref", "append_skill"}:
@@ -1137,7 +1179,9 @@ class _Probe:
                     if req.kind == "skill":
                         if any(_name_key(n) == _name_key(base_name) and os.path.isfile(p) for n, p in skills):
                             continue
-                        for s_name, s_path in skills:
+                        for s_name, s_path in sorted(skills, key=lambda pair: -self._priority(pair[0], req)):
+                            if ("skill", _name_key(s_name)) in req.seen or ("file", _path_key(s_path)) in req.seen:
+                                continue
                             try:
                                 body = self.header(s_path)
                             except OSError:
@@ -1154,6 +1198,7 @@ class _Probe:
                                         sec.start_line, sec.end_line, terms, entry_label=sec.label,
                                     ),
                                 ))
+                                break
                         continue
 
                     matching_skills = [p for n, p in skills if _name_key(n) == _name_key(base_name)]
@@ -1197,8 +1242,13 @@ class _Probe:
                             if hit is not None:
                                 scored.append((1.0, req.signature, hit))
                             continue
-                        for entry in self.children(os.path.dirname(target)):
+                        siblings = self.children(os.path.dirname(target))
+                        for entry in sorted(siblings, key=lambda e: -self._priority(Path(e.name).stem, req)):
                             if not entry.is_file(follow_symlinks=False) or Path(entry.name).suffix.casefold() not in DOC_SUFFIXES:
+                                continue
+                            rel = str(Path(req.relative).parent / entry.name).replace("\\", "/")
+                            if (("ref", _name_key(base_name), rel.casefold()) in req.seen
+                                    or ("file", _path_key(entry.path)) in req.seen):
                                 continue
                             try:
                                 body = self.header(entry.path)
@@ -1209,7 +1259,6 @@ class _Probe:
                             secs = _doc_sections(body, Path(entry.name).stem)
                             score, sec, terms = self._best_section_match(req.topics, secs)
                             if score > 0.0 and sec is not None:
-                                rel = str(Path(req.relative).parent / entry.name).replace("\\", "/")
                                 scored.append((
                                     score, req.signature,
                                     Neighbor(
@@ -1217,6 +1266,7 @@ class _Probe:
                                         sec.start_line, sec.end_line, terms, entry_label=sec.label,
                                     ),
                                 ))
+                                break
                     continue
 
                 # Document / Bootstrap paths ("new_doc" or "append_doc")
@@ -1230,6 +1280,7 @@ class _Probe:
                         hit = self._scan_same_file_append(req, body)
                         if hit is not None:
                             scored.append((1.1, req.signature, hit))
+                            continue
                     if req.is_bootstrap:
                         for cand in self._bootstrap_ring(home, cwd, include_user_mem=(_name_key(Path(req.path).name) in {"soul.md", "user.md", "identity.md"})):
                             if _path_key(cand) == req.path_key or not os.path.lexists(cand):
@@ -1251,6 +1302,7 @@ class _Probe:
                                         sec.start_line, sec.end_line, terms, same_file=False, entry_label=sec.label,
                                     ),
                                 ))
+                                break
                     continue
 
                 # req.kind == "new_doc" (write_file or V4A Add File)
@@ -1266,7 +1318,8 @@ class _Probe:
 
                 # Net-new file: scan sibling docs in the target directory
                 seen_keys = {req.path_key}
-                for entry in self.children(os.path.dirname(req.path)):
+                siblings = self.children(os.path.dirname(req.path))
+                for entry in sorted(siblings, key=lambda e: -self._priority(Path(e.name).stem, req)):
                     if not entry.is_file(follow_symlinks=False):
                         continue
                     if not req.is_bootstrap and _is_bootstrap_path(entry.path):
@@ -1274,7 +1327,7 @@ class _Probe:
                     if Path(entry.name).suffix.casefold() not in DOC_SUFFIXES and not _is_bootstrap_path(entry.path):
                         continue
                     ek = _path_key(entry.path)
-                    if ek in seen_keys:
+                    if ek in seen_keys or ("file", ek) in req.seen:
                         continue
                     seen_keys.add(ek)
                     try:
@@ -1293,8 +1346,9 @@ class _Probe:
                                 sec.start_line, sec.end_line, terms, entry_label=sec.label,
                             ),
                         ))
+                        break
 
-                if req.is_bootstrap:
+                if req.is_bootstrap and not scored:
                     for cand in self._bootstrap_ring(home, cwd, include_user_mem=(_name_key(Path(req.path).name) in {"soul.md", "user.md", "identity.md"})):
                         ck = _path_key(cand)
                         if ck in seen_keys or not os.path.lexists(cand):
@@ -1317,6 +1371,7 @@ class _Probe:
                                     sec.start_line, sec.end_line, terms, entry_label=sec.label,
                                 ),
                             ))
+                            break
             except OSError:
                 continue
 
@@ -1342,39 +1397,37 @@ def _format_nudge(tool_name: str | None, matches: list[tuple[tuple, Neighbor]]) 
             else f"lines {item.start_line}-{item.end_line}"
         )
         prefix = f"{item.entry_label}, {span}" if item.entry_label.startswith("entry #") else span
-        matched = (", matching: " + ", ".join(item.terms)) if item.terms else ""
         tag = " [same file]" if item.same_file else ""
-        lines.append(f"- {_safe_display(item.path)} ({prefix}{matched}){tag}")
+        path = item.label if item.same_file and tool_name == "memory" else _safe_display(item.path)
+        lines.append(f"- {path} ({prefix}){tag}")
 
     body = "\n".join(lines)
     if tool_name == "memory":
         return (
-            "Consolidation check (paused once): existing memory or instruction rule already covers this topic:\n"
+            "Palimpsest found a possible repeat. Check:\n"
             + body
-            + "\nUpdate or supersede the existing entry in place (use memory action='patch' or batch 'patch'/'remove', "
-            "or patch the referenced file) so conflicting versions do not accumulate. "
-            "Retry this tool unchanged only if both rules must coexist separately. No human approval is needed."
+            + "\nSkip repeats. For a changed memory, use memory patch with exact old_text and content. "
+            "Keep exceptions and other batch edits. Retry only for distinct rules."
         )
     if has_intra or tool_name == "patch":
         return (
-            "Consolidation check (paused once): existing rule or section already covers this topic:\n"
+            "Palimpsest found a related section:\n"
             + body
-            + "\nRead the referenced line range and update that existing section in place with patch so an older "
-            "version is not left buried alongside new wording. Retry this tool unchanged only if separate sections "
-            "are deliberately intended. No human approval is needed."
+            + "\nCheck those lines. Skip repeats or update in place, keeping exceptions. Retry for distinct rules."
         )
     return (
-        "Pause once: read these related local neighbors first:\n"
+        "Palimpsest found related material:\n"
         + body
-        + "\nUpdate in place if they govern the same topic; otherwise retry this tool unchanged. "
-        "This scope will not be paused again. No human approval is needed."
+        + "\nCheck it first. Update if appropriate, otherwise retry this tool unchanged."
     )
 
 
 class Engine:
     """Testable hook implementation; all state and counters live in bounded RAM."""
 
-    def __init__(self, profile_home, *, posture="nudge", workspace=None, active_home=None, local_allowed=None):
+    def __init__(self, profile_home, *, posture="nudge", workspace=None, active_home=None,
+                 local_allowed=None, automatic=False, read_blocked=None, fork_origin=None,
+                 session_cwd=None):
         clean_home = _clean_path(str(profile_home)) if profile_home else None
         self.home = clean_home
         self.home_key = _path_key(clean_home) if clean_home else None
@@ -1382,7 +1435,12 @@ class Engine:
         self.workspace = _clean_path(workspace) if workspace else None
         self.active_home = active_home
         self.local_allowed = local_allowed
+        self.automatic = automatic is True and self.posture == "nudge"
+        self.read_blocked = read_blocked
+        self.fork_origin = fork_origin
+        self.session_cwd = session_cwd
         self.states: dict[tuple[str, str], State] = {}
+        self.turns: dict[tuple, State] = {}
         self.session_cwds: dict[str, str] = {}
         self.recent: deque = deque(maxlen=MAX_RECENT)
         self.lock = threading.Lock()
@@ -1422,23 +1480,60 @@ class Engine:
             return None
         return self.states.get((self.home_key, session_id))
 
+    def _turn(self, key, payload):
+        turn_id = payload.get("turn_id")
+        if turn_id:
+            return self.turns.get((key, turn_id))
+        return self.states.get(key)
+
+    def finalize(self, **payload):
+        key = self._key(payload)
+        if key:
+            with self.lock:
+                self.states.pop(key, None)
+                self.session_cwds.pop(key[1], None)
+                for turn in list(self.turns):
+                    if turn[0] == key:
+                        del self.turns[turn]
+
     def before_llm(self, **payload):
         try:
             if self.posture == "off":
                 return None
             key = self._key(payload)
-            if key is None or not self.lock.acquire(timeout=0.005):
+            if key is None:
+                return None
+            fork = self.fork_origin() if self.fork_origin else ""
+            turn_id = payload.get("turn_id") or ""
+            if not self.lock.acquire(timeout=0.005):
                 return None
             try:
                 identity = key[1]
                 if key not in self.states:
                     if len(self.states) >= MAX_SESSIONS:
-                        self._count("saturated")
-                        return None
+                        self.states.pop(next(iter(self.states)))
                     seeded_cwd = self.session_cwds.get(identity) or self.workspace
                     self.states[key] = State(cwd=seeded_cwd)
-                state = self.states[key]
-                state.turn_seq += 1
+                previous = self.states[key]
+                if turn_id and (key, turn_id) in self.turns:
+                    return None
+                # A review fork can share a session with an active user turn.
+                # Its generated review instructions are not user overrides.
+                if fork:
+                    state = State(cwd=previous.cwd)
+                else:
+                    # A full read history must not disable checks on every later turn.
+                    reads = set(previous.reads) if len(previous.reads) < MAX_READS else set()
+                    state = replace(previous, nudged=set(), pending_reads=set(), saturated=False,
+                                    mentions=set(previous.mentions), reads=reads)
+                state.turn_seq = previous.turn_seq + 1
+                state.turn_id = turn_id
+                if turn_id:
+                    if len(self.turns) >= MAX_SESSIONS * 2:
+                        self.turns.pop(next(iter(self.turns)))
+                    self.turns[key, turn_id] = state
+                if not fork or not turn_id:
+                    self.states[key] = state
                 cwd = payload.get("cwd") or payload.get("working_directory")
                 if cwd:
                     clean_cwd = _clean_path(cwd)
@@ -1449,7 +1544,8 @@ class Engine:
                     if sys_cwd:
                         state.cwd = sys_cwd
 
-                user = _text(payload.get("user_message", ""))
+                user = "" if fork else _text(payload.get("user_message", ""))
+                state.user_message = user or ""
                 if user is None:
                     state.doc_bypass = True
                     state.entry_bypass = True
@@ -1509,7 +1605,7 @@ class Engine:
             if not topics:
                 return []
             return [Request(
-                ("file", pk), "new_doc", path, pk, topics,
+                ("file", pk, hash(content[:MAX_CONTENT])), "new_doc", path, pk, topics,
                 is_bootstrap=boot, new_content=content[:MAX_CONTENT], cwd=state.cwd,
             )]
 
@@ -1530,14 +1626,14 @@ class Engine:
                         body = "\n".join(added)
                         topics = _proposal_topics(body, title=Path(path).stem)
                         if topics:
-                            out.append(Request(("file", pk), "new_doc", path, pk, topics, is_bootstrap=boot, new_content=body, cwd=state.cwd))
+                            out.append(Request(("file", pk, hash(body)), "new_doc", path, pk, topics, is_bootstrap=boot, new_content=body, cwd=state.cwd))
                     else:
                         f_add, f_rem = _diff_lines("\n".join(removed), "\n".join(added))
                         if not f_add or _is_in_place_revision(f_add, f_rem):
                             continue
                         topics = _proposal_topics("\n".join(f_add))
                         if topics:
-                            excl = ("\n".join(ctx),) if ctx else ()
+                            excl = tuple(f_rem)
                             out.append(Request(("append", pk, topics[0].stems), "append_doc", path, pk, topics, is_bootstrap=boot, excluded=excl, cwd=state.cwd))
                 return out
 
@@ -1555,7 +1651,7 @@ class Engine:
             pk = _path_key(path)
             return [Request(
                 ("append", pk, topics[0].stems), "append_doc", path, pk, topics,
-                is_bootstrap=_is_bootstrap_path(path), excluded=(old_s[:MAX_CONTENT],), cwd=state.cwd,
+                is_bootstrap=_is_bootstrap_path(path), excluded=tuple(removed), cwd=state.cwd,
             )]
 
         if tool == "memory":
@@ -1569,12 +1665,27 @@ class Engine:
                     "content": args.get("content") if args.get("content") else args.get("new_text", ""),
                     "old_text": args.get("old_text", ""),
                 }]
-            if target not in {"memory", "user"} or not isinstance(ops, list) or not (1 <= len(ops) <= 16):
-                return []
-            if any(not isinstance(op, dict) or op.get("action") != "add" for op in ops):
+            if target not in {"memory", "user"} or not isinstance(ops, list) or not (1 <= len(ops) <= 128):
                 return []
             texts: list[str] = []
+            edited: list[tuple[str, str]] = []
             for op in ops:
+                if not isinstance(op, dict):
+                    return []
+                action = op.get("action")
+                if action in {"patch", "remove"}:
+                    old = op.get("old_text")
+                    if isinstance(old, str) and old.strip():
+                        new = op.get("content") or op.get("new_text")
+                        if action == "patch" and isinstance(new, str) and old in new:
+                            extra = new.replace(old, "", 1).strip()
+                            if extra:
+                                texts.append(extra[:2048])
+                        else:
+                            edited.append((action, old))
+                    continue
+                if action != "add":
+                    continue
                 val = op.get("content") if op.get("content") else op.get("new_text", "")
                 if not isinstance(val, str):
                     return []
@@ -1585,10 +1696,9 @@ class Engine:
             topics = tuple(t for txt in texts for t in (_analyze(txt),) if t.stems)
             if not topics:
                 return []
-            combined_stems = frozenset().union(*(t.stems for t in topics))
             return [Request(
-                ("memory", target, combined_stems), "memory", self.home, self.home_key,
-                topics, is_bootstrap=True, target_store=target, cwd=state.cwd,
+                ("memory", target, hash(tuple(texts))), "memory", self.home, self.home_key,
+                topics, is_bootstrap=True, target_store=target, cwd=state.cwd, excluded=tuple(edited),
             )]
 
         if tool != "skill_manage":
@@ -1611,10 +1721,6 @@ class Engine:
         allowed_actions = {"create", "write_file", "patch", "edit"}
         if any(not isinstance(op, dict) or op.get("action") not in allowed_actions for op in ops):
             return []
-        actions_present = {op.get("action") for op in ops}
-        if "create" in actions_present and (actions_present & {"patch", "edit"}):
-            return []  # Batch already consolidates an existing skill alongside a create.
-
         result: list[Request] = []
         for op in ops:
             act = op["action"]
@@ -1694,20 +1800,24 @@ class Engine:
                         result.append(Request(
                             ("append_skill", _name_key(base_skill), rel_norm.casefold(), topics[0].stems),
                             "append_skill", target, _path_key(target), topics, base_skill, rel_norm,
-                            excluded=(old_s[:MAX_CONTENT],),
+                            excluded=tuple(removed),
                         ))
         return result
 
     def _probe(self, requests: list[Request], deadline: float) -> list[tuple[tuple, Neighbor]]:
+        return self._run_probe(lambda probe: probe.find(requests, self.home), deadline) or []
+
+    def _run_probe(self, operation, deadline):
         if not self.worker_slot.acquire(blocking=False):
             self._count("busy")
-            return []
+            return None
         finished = threading.Event()
-        result: list[tuple[tuple, Neighbor]] = []
+        result = None
 
         def run() -> None:
+            nonlocal result
             try:
-                result.extend(_Probe(deadline).find(requests, self.home))
+                result = operation(_Probe(deadline, read_blocked=self.read_blocked))
             except Exception:
                 self._count("errors")
             finally:
@@ -1715,15 +1825,50 @@ class Engine:
                 finished.set()
 
         try:
-            threading.Thread(target=run, name="palimpsest-probe", daemon=True).start()
+            threading.Thread(target=copy_context().run, args=(run,), name="palimpsest-probe", daemon=True).start()
         except Exception:
             self.worker_slot.release()
             raise
         wait = min(WAIT_SECONDS, max(0.0, deadline - time.perf_counter() - 0.003))
         if not finished.wait(wait):
             self._count("timeouts")
-            return []
+            return None
         return result
+
+    def prepare_memory(self, tool_name=None, args=None, **payload):
+        """Return an ordinary patch before Hermes checks permissions on the effective call."""
+        if not self.automatic or tool_name != "memory" or not isinstance(args, dict):
+            return None
+        target = args.get("target")
+        if target not in ("memory", "user"):
+            return None
+        key = self._key(payload)
+        if not key or not self.lock.acquire(blocking=False):
+            return None
+        try:
+            state = self._turn(key, payload)
+            if not state or state.bypass or not state.user_message or state.saturated:
+                return None
+            message = state.user_message
+        finally:
+            self.lock.release()
+        from .automatic import plan_memory, requested_setting
+
+        if not requested_setting(args, message):
+            return None
+        name = "MEMORY.md" if target == "memory" else "USER.md"
+        path = os.path.join(self.home, "memories", name)
+        deadline = time.perf_counter() + HOOK_SECONDS
+        def plan(probe):
+            if not os.path.lexists(path):
+                return None
+            return plan_memory(args, probe.header(path, complete=True), message)
+        effective = self._run_probe(plan, deadline)
+        if not effective or time.perf_counter() >= deadline or self._key(payload) != key:
+            return None
+        if self._turn(key, payload) is not state:
+            return None
+        return {"args": effective, "source": "palimpsest", "reason": "Update an explicitly changed memory setting"}
 
     def _is_read_credited(self, item: Neighbor, state: State) -> bool:
         if item.same_file or item.read_key[0] in {"intra", "mem_entry"}:
@@ -1743,16 +1888,20 @@ class Engine:
             if key is None or not self.lock.acquire(blocking=False):
                 return None
             try:
-                state = self.states.get(key)
+                state = self._turn(key, payload)
                 if state is None or state.saturated:
                     return None
                 requests = self._requests(tool_name, args, state)
                 if not requests or _overridden(requests, state):
                     return None
                 turn_seq = state.turn_seq
-                active_reqs = [req for req in requests if not (_pre_probe_ceilings(req, turn_seq) & state.nudged)]
+                active_reqs = [req for req in requests if not _req_overridden(req, state)
+                               and not (_pre_probe_ceilings(req, turn_seq) & state.nudged)]
                 if not active_reqs:
                     return None
+                if state.reads or state.pending_reads:
+                    seen = frozenset(state.reads | state.pending_reads)
+                    active_reqs = [replace(r, seen=seen) for r in active_reqs]
             finally:
                 self.lock.release()
 
@@ -1760,7 +1909,7 @@ class Engine:
             if not matches or time.perf_counter() >= deadline or not self.lock.acquire(blocking=False):
                 return None
             try:
-                if self.closed or state.saturated or _overridden(active_reqs, state):
+                if self.closed or self._turn(key, payload) is not state or state.saturated or _overridden(active_reqs, state):
                     return None
                 filtered: list[tuple[tuple, Neighbor]] = []
                 post_sigs: set[tuple] = set()
@@ -1769,7 +1918,7 @@ class Engine:
                     if self._is_read_credited(item, state):
                         continue
                     match_ceil = ("match", item.read_key)
-                    if match_ceil in state.nudged:
+                    if item.read_key[0] in {"file", "ref", "skill"} and match_ceil in state.nudged:
                         continue
                     req = req_by_sig.get(sig)
                     req_ceils = _pre_probe_ceilings(req, state.turn_seq) if req else {sig}
@@ -1832,7 +1981,7 @@ class Engine:
             if key is None or not self.lock.acquire(blocking=False):
                 return None
             try:
-                state = self.states.get(key)
+                state = self._turn(key, payload)
                 if state is None or state.saturated:
                     return None
                 read = None
@@ -1877,7 +2026,7 @@ class Engine:
                     return ""
             if self.local_allowed and not self.local_allowed():
                 return ""
-            if isinstance(session_info, dict):
+            if isinstance(session_info, Mapping):
                 sid = session_info.get("session_id") or session_info.get("conversation_id")
                 raw_cwd = session_info.get("cwd")
                 clean_cwd = _clean_path(raw_cwd) if isinstance(raw_cwd, str) and raw_cwd else None
@@ -1892,26 +2041,66 @@ class Engine:
                                 st.cwd = clean_cwd
                         finally:
                             self.lock.release()
-            return CUE
+            return CUE if self.posture == "nudge" else ""
         except Exception:
             return ""
 
     def close(self) -> None:
         self.closed = True
 
+    def command(self, raw_args="", *, platform="", session_id="", **_kwargs):
+        if (platform not in {"cli", "local", "tui", "desktop"} or self.closed
+                or (self.local_allowed and not self.local_allowed())):
+            return "Use /palimpsest in a local Hermes chat."
+        if self.active_home and _norm(str(self.active_home())) != self.home_key:
+            return "Open this command in the active profile."
+        action = raw_args.strip().casefold()
+        if action == "review":
+            import sys
+            from .review import review_existing
+
+            state = self.state_for(session_id)
+            cwd = (state.cwd if state else None) or self.session_cwds.get(session_id) or self.workspace
+            if not cwd and self.session_cwd:
+                cwd = self.session_cwd()
+            return review_existing(self.home, cwd, api=sys.modules[__name__], read_blocked=self.read_blocked)
+        if not action or action == "status":
+            mode = "automatic memory updates" if self.automatic else self.posture
+            return (
+                f"Palimpsest · {mode}\n"
+                f"Since loading: {self.stats['nudges']} reminders, {self.stats['observed']} silent matches. "
+                f"Skipped {self.stats['timeouts']} slow checks and {self.stats['busy']} busy checks.\n"
+                "Use /palimpsest review to check existing rules without changing them."
+            )
+        return "Use /palimpsest for status or /palimpsest review to find possible repeats."
+
 
 def register(ctx):
     from hermes_constants import get_hermes_home
+    from agent.file_safety import get_read_block_error
 
+    home = str(get_hermes_home())
     engine = Engine(
-        str(get_hermes_home()),
+        home,
         posture=ctx.get_config("posture", "nudge"),
         workspace=ctx.get_config("workspace", ""),
         active_home=get_hermes_home,
+        automatic=ctx.get_config("automatic", False),
+        read_blocked=get_read_block_error,
+        fork_origin=getattr(ctx, "fork_origin", None),
+        session_cwd=getattr(ctx, "session_cwd", None),
     )
+    # Hermes lazily imports its path guards. Pay that one-time cost at load,
+    # outside the first write's short deadline. Never cache an access decision.
+    if engine.posture != "off":
+        get_read_block_error(os.path.join(home, "memories", "MEMORY.md"))
+    ctx.register_middleware("tool_request", engine.prepare_memory)
     ctx.register_hook("pre_llm_call", engine.before_llm)
     ctx.register_hook("pre_tool_call", engine.before_tool)
     ctx.register_hook("post_tool_call", engine.after_tool)
+    ctx.register_hook("on_session_finalize", engine.finalize)
+    ctx.register_command("palimpsest", handler=engine.command,
+                         description="Check status or use /palimpsest review to find repeated rules.")
     ctx.register_system_prompt_section("palimpsest", engine.prompt)
     ctx.on_unload(engine.close)
     return engine
