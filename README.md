@@ -1,8 +1,8 @@
 # Palimpsest for Hermes
 
-**When a rule changes, help Hermes update the original.** Palimpsest checks what Hermes is about to save against existing memories, instructions, notes and skills.
+![Palimpsest by ProDyn.ai. Help Hermes update rules without adding duplicates.](docs/media/readme-hero.png)
 
-![Palimpsest points Hermes back to an earlier rule so it can revise that rule in place.](docs/media/readme-hero.png)
+**When a rule changes, help Hermes update the original.** Palimpsest checks what Hermes is about to save against existing memories, instructions, notes and skills.
 
 Suppose you used to restart a service after every configuration change. Now you want Hermes to reload it and restart only after a binary upgrade. If Hermes tries to add a second rule, Palimpsest points it back to the original so it can revise the rule and keep the exception.
 
@@ -20,7 +20,9 @@ Start a fresh session. **Suggestions are on by default.** A likely repeat pauses
 
 Start with `/palimpsest review` in a local Hermes chat. It runs locally without a model call. It lists up to eight pairs of locations, with likely conflicts first. **Reviews never edit your rules.** Ask Hermes to compare a pair and preserve the exceptions that still apply.
 
-If `SOUL.md` says “Always restart the worker after deployment” and `AGENTS.md` says “Never restart the worker after deployment,” Palimpsest can flag both locations. A project override might be deliberate. Palimpsest leaves that decision to you.
+In this example, `SOUL.md` says "Always restart the worker after deployment" and `AGENTS.md` says "Never restart the worker after deployment." The review also spots two versions of an email reminder in `MEMORY.md`. Check whether the project has a deliberate exception before changing either instruction.
+
+![Output of /palimpsest review on three sample files. The startup instructions conflict on line 1, and lines 1 and 3 of MEMORY.md might repeat the same rule. No files changed.](docs/media/local-review.png)
 
 **Check startup instructions for conflicts** is on by default. Turn it off to exclude bootstrap files from live checks and both kinds of review. This includes profile and project instructions such as `SOUL.md`, `AGENTS.md`, `HERMES.md`, `CLAUDE.md`, `BOOTSTRAP.md` and Cursor rules. Memory checks still work. The review can compare files even if Hermes currently loads only one of them.
 
@@ -33,6 +35,10 @@ If `SOUL.md` says “Always restart the worker after deployment” and `AGENTS.m
 | **off** (default) | Checks stay local. Palimpsest makes no model calls. |
 | **manual** | Run `/palimpsest deep` when you want a comparison. |
 | **weekly** or **daily** | Hermes also runs the review when idle, after the first interval has elapsed. |
+
+The Hermes Desktop form below shows the defaults. Startup checks are on. Automatic memory updates and model reviews are off.
+
+![Hermes Desktop settings preview with nudge selected, startup checks enabled, automatic updates and reviews by meaning off, and the optional project folder blank.](docs/media/settings.png)
 
 For the last saved meaning-based report, run `/palimpsest results` in a local Hermes chat. It shows possible repeats, revisions and conflicts with file locations. Check the originals before acting. A newer line can be wrong, and a rule for staging can differ from production.
 
