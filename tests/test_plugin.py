@@ -18,7 +18,7 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("palimpsest_plugin", ROOT / "__init__.py")
+SPEC = importlib.util.spec_from_file_location("neighbor_plugin", ROOT / "__init__.py")
 plugin = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = plugin
 SPEC.loader.exec_module(plugin)
@@ -365,6 +365,8 @@ class PluginTests(unittest.TestCase):
 
     def test_windows_case_mismatch_still_credits_prior_read(self):
         mixed = self.put(self.docs / "Release-Runbook.MD", "# Production Release Checklist\nRun pytest before tagging.")
+        if not (self.docs / "release-runbook.md").exists():
+            self.skipTest("case-sensitive filesystem")
         self.read(str(self.docs / "release-runbook.md"))
         self.assertIsNone(self.write(path="release-runbook-v2.md", content="Production release checklist: run pytest before tagging."))
         self.assertTrue(mixed.exists())
@@ -1131,7 +1133,7 @@ class PluginTests(unittest.TestCase):
 
         with mock.patch.object(plugin._Probe, "find", check):
             self.assertEqual(self.write().get("action"), "block")
-        self.assertEqual(seen, ["palimpsest-probe"])
+        self.assertEqual(seen, ["neighbor-probe"])
 
     def test_runtime_is_read_only_and_leaves_no_disk_sidecar(self):
         before = {str(path.relative_to(self.root)) for path in self.root.rglob("*")}
@@ -1217,9 +1219,15 @@ class PluginTests(unittest.TestCase):
             engine = plugin.register(ctx)
         safety.get_read_block_error.assert_called_once_with(str(self.home / "memories" / "MEMORY.md"))
         self.assertEqual(set(ctx.hooks), {"pre_llm_call", "pre_tool_call", "post_tool_call", "on_session_finalize"})
-        self.assertEqual(ctx.command, ("palimpsest", engine.command))
+        self.assertEqual(ctx.command, ("neighbor", engine.command))
         self.assertEqual(ctx.middleware, ("tool_request", engine.prepare_memory))
-        self.assertIn("palimpsest", ctx.prompts)
+        self.assertIn("neighbor", ctx.prompts)
+        self.assertNotIn("palimpsest", ctx.prompts)
+        manifest = (ROOT / "plugin.yaml").read_text(encoding="utf8").splitlines()
+        self.assertIn("name: neighbor", manifest)
+        self.assertIn("label: Palimpsest", manifest)
+        self.assertIn("/neighbor review", engine.command(platform="local"))
+        self.assertNotIn("/palimpsest", engine.command(platform="local"))
         self.assertEqual(len(ctx.cleanup), 1)
         ctx.cleanup[0]()
         self.assertTrue(engine.closed)

@@ -149,7 +149,7 @@ class SemanticReviewTests(unittest.TestCase):
                 self.load("weekly")
                 self.ctx.register_idle_task.assert_not_called()
                 self.assertIn("inactive", self.command("status"))
-                self.assertIn("/palimpsest review", self.command())
+                self.assertIn("/neighbor review", self.command())
                 self.assertIn("Checked", self.command("review"))
         self.model.assert_not_called()
 

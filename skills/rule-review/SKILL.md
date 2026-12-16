@@ -13,4 +13,4 @@ Compare the subject, scope, trigger, action, value and exceptions, even when the
 - **revision** means one explicitly updates the other or adds a material detail worth preserving.
 - **conflict** means both apply under the same conditions and they cannot both be followed.
 
-Never infer precedence from file order, age or position. Prefer conflicts, then revisions. Report at most eight pairs. Reference both supplied IDs or locations. Avoid quoting private text. Use the requested response format. With no passages, suggest /palimpsest review for a local check or /palimpsest deep for an enabled model review.
+Never infer precedence from file order, age or position. Prefer conflicts, then revisions. Report at most eight pairs. Reference both supplied IDs or locations. Avoid quoting private text. Use the requested response format. With no passages, suggest /neighbor review for a local check or /neighbor deep for an enabled model review.

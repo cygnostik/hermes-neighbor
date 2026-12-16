@@ -1,6 +1,6 @@
-name: palimpsest
+name: neighbor
 label: Palimpsest
-version: "2.2.0"
+version: "2.2.1"
 manifest_version: 2
 api_version: 1
 requires_hermes: ">=0.23.2"
@@ -45,7 +45,7 @@ config_schema:
     label: Review rules by meaning
     choices: ["off", "manual", "weekly", "daily"]
     default: "off"
-    description: 'Choose manual for /palimpsest deep, or weekly or daily to add idle reviews. Reviews may send excerpts to your configured model provider and use tokens. See /palimpsest results. No rules are changed.'
+    description: 'Choose manual for /neighbor deep, or weekly or daily to add idle reviews. Reviews may send excerpts to your configured model provider and use tokens. See /neighbor results. No rules are changed.'
   workspace:
     type: str
     label: Project folder (optional)

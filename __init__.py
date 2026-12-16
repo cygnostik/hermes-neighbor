@@ -441,6 +441,25 @@ def _path_key(path: str) -> str:
     return unicodedata.normalize("NFC", os.path.normcase(os.path.normpath(path)))
 
 
+def _same_regular_file(left: str, right: str) -> bool:
+    try:
+        a, b = os.lstat(left), os.lstat(right)
+        return bool(a.st_ino and stat.S_ISREG(a.st_mode) and os.path.samestat(a, b))
+    except OSError:
+        return False
+
+
+def _workspace_paths(directory: Path):
+    # Check the preferred spelling first, even when its read policy denies it.
+    # A second spelling may be a distinct file on a case-sensitive volume.
+    names = {}
+    for name in WORKSPACE_BOOTSTRAPS:
+        path = str(directory / name)
+        first = names.setdefault(name.casefold(), path)
+        if path == first or not _same_regular_file(first, path):
+            yield path
+
+
 def _clean_path(path, cwd: str | None = None, *, allow_tilde: bool = True) -> str | None:
     if not isinstance(path, str) or not path or len(path) > MAX_PATH or "\x00" in path:
         return None
@@ -1081,8 +1100,8 @@ class _Probe:
                 chain.append(parent)
                 cur = parent
             for directory in chain:
-                for name in WORKSPACE_BOOTSTRAPS:
-                    _push(str(directory / name))
+                for candidate in _workspace_paths(directory):
+                    _push(candidate)
                 rules_dir = directory / ".cursor" / "rules"
                 if os.path.isdir(rules_dir):
                     for entry in self.children(str(rules_dir)):
@@ -1374,6 +1393,10 @@ class _Probe:
                         continue
                     ek = _path_key(entry.path)
                     if ek in seen_keys or ("file", ek) in req.seen:
+                        continue
+                    if any(key[0] == "file" and key[1].casefold() == ek.casefold()
+                           and self.alive() and _same_regular_file(key[1], entry.path)
+                           for key in req.seen):
                         continue
                     seen_keys.add(ek)
                     try:
@@ -1874,7 +1897,7 @@ class Engine:
                 finished.set()
 
         try:
-            threading.Thread(target=copy_context().run, args=(run,), name="palimpsest-probe", daemon=True).start()
+            threading.Thread(target=copy_context().run, args=(run,), name="neighbor-probe", daemon=True).start()
         except Exception:
             self.worker_slot.release()
             raise
@@ -1917,7 +1940,7 @@ class Engine:
             return None
         if self._turn(key, payload) is not state:
             return None
-        return {"args": effective, "source": "palimpsest", "reason": "Update an explicitly changed memory setting"}
+        return {"args": effective, "source": "neighbor", "reason": "Update an explicitly changed memory setting"}
 
     def _is_read_credited(self, item: Neighbor, state: State) -> bool:
         if item.same_file or item.read_key[0] in {"intra", "mem_entry"}:
@@ -2110,7 +2133,7 @@ class Engine:
     def command(self, raw_args="", *, platform="", session_id="", **_kwargs):
         if (platform not in {"cli", "local", "tui", "desktop"} or self.closed
                 or (self.local_allowed and not self.local_allowed())):
-            return "Use /palimpsest in a local Hermes chat."
+            return "Use /neighbor in a local Hermes chat."
         if self.active_home and _norm(str(self.active_home())) != self.home_key:
             return "Open this command in the active profile."
         action = raw_args.strip().casefold()
@@ -2140,9 +2163,9 @@ class Engine:
                 f"Startup instructions {'on' if self.bootstrap else 'off'}. Review by meaning {semantic}.\n"
                 f"Since loading: {self.stats['nudges']} reminders, {self.stats['observed']} silent matches. "
                 f"Skipped {self.stats['timeouts']} slow checks and {self.stats['busy']} busy checks.\n"
-                "/palimpsest review for local checks, /palimpsest deep for meaning, /palimpsest results for the last report."
+                "/neighbor review for local checks, /neighbor deep for meaning, /neighbor results for the last report."
             )
-        return "Use /palimpsest for status, or add review, deep or results."
+        return "Use /neighbor for status, or add review, deep or results."
 
 
 def register(ctx):
@@ -2172,7 +2195,7 @@ def register(ctx):
     ctx.register_hook("pre_tool_call", engine.before_tool)
     ctx.register_hook("post_tool_call", engine.after_tool)
     ctx.register_hook("on_session_finalize", engine.finalize)
-    ctx.register_command("palimpsest", handler=engine.command,
+    ctx.register_command("neighbor", handler=engine.command,
                          description="Check rules for repeats and conflicts. Use review, deep or results.")
     if callable(getattr(ctx, "register_skill", None)):
         ctx.register_skill("rule-review", Path(__file__).parent / "skills" / "rule-review" / "SKILL.md",
@@ -2186,6 +2209,6 @@ def register(ctx):
                                interval_hours=168 if engine.semantic_review == "weekly" else 24,
                                min_idle_hours=2, first_run="defer")
         engine.idle_registered = True
-    ctx.register_system_prompt_section("palimpsest", engine.prompt)
+    ctx.register_system_prompt_section("neighbor", engine.prompt)
     ctx.on_unload(engine.close)
     return engine

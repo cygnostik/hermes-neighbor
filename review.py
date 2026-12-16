@@ -29,8 +29,8 @@ def _instructions(api, probe, home, workspace):
     for name in api.HOME_BOOTSTRAPS:
         yield home / name, home, "profile"
     if workspace and probe.safe(str(workspace)):
-        for name in api.WORKSPACE_BOOTSTRAPS:
-            yield workspace / name, workspace, "project"
+        for candidate in api._workspace_paths(workspace):
+            yield Path(candidate), workspace, "project"
         for entry in probe.children(str(workspace / ".cursor" / "rules")):
             if entry.name.casefold().endswith(".mdc"):
                 yield Path(entry.path), workspace, "project"
@@ -248,7 +248,7 @@ def review_existing(home, workspace=None, *, api, read_blocked=None, bootstrap=T
             _review_lock.release()
 
     worker = threading.Thread(
-        target=copy_context().run, args=(run,), name="palimpsest-review", daemon=True
+        target=copy_context().run, args=(run,), name="neighbor-review", daemon=True
     )
     try:
         worker.start()

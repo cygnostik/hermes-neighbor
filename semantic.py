@@ -118,7 +118,7 @@ def _compare(ctx, page, fresh, instructions, allowed):
         system_prompt=instructions,
         instructions="Compare all supplied passages. Use integer IDs for a and b. Return empty pairs if none.",
         input=[{"type": "text", "text": _json(items)}], json_schema=_SCHEMA,
-        max_tokens=512, timeout=30, purpose="palimpsest.rule-review",
+        max_tokens=512, timeout=30, purpose="neighbor.rule-review",
     )
     return {"valid": refs, "pairs": _validated(response.parsed, refs)}
 
@@ -168,7 +168,7 @@ def last_report(ctx):
             return f"Last review · {record['at']} · {record['scope']}\n" + _report(record)
     except Exception:
         return "Could not read the saved report."
-    return "No saved review yet. Enable review by meaning and use /palimpsest deep."
+    return "No saved review yet. Enable review by meaning and use /neighbor deep."
 
 
 def run_review(engine, api, cwd, *, scheduled):
@@ -180,7 +180,7 @@ def run_review(engine, api, cwd, *, scheduled):
         ctx = engine.context
         if (not callable(getattr(ctx, "redact_text", None)) or not hasattr(ctx, "state")
                 or not callable(getattr(getattr(ctx, "llm", None), "complete_structured", None))):
-            return "This Hermes version lacks a required review feature. Use /palimpsest review for a local check."
+            return "This Hermes version lacks a required review feature. Use /neighbor review for a local check."
         scan = {}
         result = review_existing(engine.home, cwd, api=api, read_blocked=engine.read_blocked,
                                  bootstrap=engine.bootstrap, collect=scan)
@@ -241,10 +241,10 @@ def run_review(engine, api, cwd, *, scheduled):
                     "Unchanged batches. No new model call.\n" + _report(record))
         if scheduled:
             n = len(record["findings"])
-            return f"Review complete. {n} possible {'match' if n == 1 else 'matches'}. Use /palimpsest results."
+            return f"Review complete. {n} possible {'match' if n == 1 else 'matches'}. Use /neighbor results."
         return _report(record)
     except Exception:
         # Never forward provider errors, prompt fragments or paths into scheduler logs.
-        return "Could not complete the review by meaning. Check your model or use /palimpsest review. No rules changed."
+        return "Could not complete the review by meaning. Check your model or use /neighbor review. No rules changed."
     finally:
         _LOCK.release()
