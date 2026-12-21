@@ -1,7 +1,9 @@
 name: neighbor
 label: Palimpsest
-version: "2.2.1"
-manifest_version: 2
+version: "2.2.2"
+# Hermes reads config_schema on v1 too. On v2, discovery warns about
+# provides_middleware even though validation requires it (Hermes #131257).
+manifest_version: 1
 api_version: 1
 requires_hermes: ">=0.23.2"
 description: Help Hermes update existing rules. Find repeats and possible conflicts locally or schedule a review for rules phrased differently.
