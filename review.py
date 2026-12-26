@@ -19,6 +19,25 @@ _MAX_PAIRS = 8
 _SKILL_SLOTS = 8
 _PASSAGES_PER_SECONDARY_FILE = 32
 _review_lock = threading.Lock()
+PROJECT_SKIPPED = "Project skipped. The requested folder was unavailable."
+
+
+def _project_available(probe, workspace):
+    if workspace is None:
+        return False
+    path = str(workspace)
+    try:
+        if not probe.safe(path, directory=True):
+            return False
+        if probe.read_blocked and probe.read_blocked(path):
+            return False
+        if not os.access(path, os.R_OK | os.X_OK):
+            return False
+        # Open the directory without enumerating unrelated files or spending the entry budget.
+        with os.scandir(path):
+            return True
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _instructions(api, probe, home, workspace):
@@ -42,9 +61,8 @@ def _documents(api, probe, workspace):
     for name in ("docs", "notes", "runbooks"):
         listing = api._Probe(probe.deadline, read_blocked=probe.read_blocked)
         entries = listing.children(str(workspace / name))
-        # Keep a high-water mark to report a partial listing. Each folder has
-        # its own entry budget so a large docs folder can't hide the others.
-        probe.entries = max(probe.entries, listing.entries)
+        # Each folder has its own entry budget so a large docs folder can't hide the others.
+        probe.incomplete |= listing.incomplete
         folders.append(sorted(
             Path(entry.path) for entry in entries
             if not entry.name.startswith(".") and Path(entry.name).suffix.casefold() in {".md", ".markdown", ".txt"}
@@ -68,7 +86,7 @@ def _sources(api, probe, home, workspace):
     for _, path in skills[:_SKILL_SLOTS]:
         yield Path(path), home, "skill"
     yield from instructions
-    probe.entries = max(probe.entries, listing.entries)
+    probe.incomplete |= listing.incomplete
     if workspace and workspace not in (home, workspace.parent, Path.home()) and probe.safe(str(workspace)):
         yield from _documents(api, probe, workspace)
     for _, path in skills[_SKILL_SLOTS:]:
@@ -106,13 +124,13 @@ def _passages(api, sections, kind):
         yield section, api._analyze(section.raw)
 
 
-def _scan(api, home, workspace, probe, collect=None):
+def _scan(api, home, workspace, probe, collect=None, project_skipped=False):
     seen = set()
     passages = []
     by_term = defaultdict(list)
     pairs = []
     conflicts = []
-    partial = False
+    partial = project_skipped
     files = 0
     for path, base, kind in _sources(api, probe, home, workspace):
         if not probe.alive() or probe.headers >= api.MAX_HEADERS or len(passages) >= _MAX_PASSAGES:
@@ -128,11 +146,12 @@ def _scan(api, home, workspace, probe, collect=None):
             info = os.lstat(path)
             if not stat.S_ISREG(info.st_mode):
                 continue
+            before = probe.headers
             body = probe.header(str(path))
         except OSError:
             partial = True
             continue
-        if not body and info.st_size:
+        if probe.headers == before or (not body and info.st_size):
             partial = True
             continue
         files += 1
@@ -196,13 +215,15 @@ def _scan(api, home, workspace, probe, collect=None):
                 # push a profile or project rule out of the preview.
                 pairs.append((not secondary, *best))
             passages.append((here, topic, kind, heading, section.raw, keys))
-    partial = partial or probe.entries >= api.MAX_ENTRIES or not probe.alive()
+    partial = partial or probe.incomplete or not probe.alive()
     if collect is not None:
-        collect.update(passages=passages, partial=partial, files=files)
+        collect.update(passages=passages, partial=partial, files=files, project_skipped=project_skipped)
         return "Ready"
     scope = "this profile and project" if workspace else "this profile"
     noun = "file" if files == 1 else "files"
     lines = [f"Checked {files} {noun} in {scope}. No files changed."]
+    if project_skipped:
+        lines.append(PROJECT_SKIPPED)
     if conflicts:
         lines.append("Possible conflicts. Check which rule applies before editing.")
         for first, second, reason in conflicts[:_MAX_PAIRS]:
@@ -223,9 +244,11 @@ def _scan(api, home, workspace, probe, collect=None):
     return "\n".join(lines)
 
 
-def review_existing(home, workspace=None, *, api, read_blocked=None, bootstrap=True, collect=None) -> str:
+def review_existing(home, workspace=None, *, api, read_blocked=None, bootstrap=True, collect=None,
+                    project_requested=False) -> str:
     """Return a local preview. A stalled disk cannot tie up the command loop."""
     home = api._clean_path(str(home), allow_tilde=False)
+    project_requested = project_requested or workspace not in (None, "")
     workspace = api._clean_path(str(workspace), allow_tilde=False) if workspace else None
     if not home or home.startswith(("\\\\", "//")):
         return "A local Hermes profile is required. No files changed."
@@ -241,7 +264,8 @@ def review_existing(home, workspace=None, *, api, read_blocked=None, bootstrap=T
         try:
             root = Path(workspace) if workspace else None
             probe = api._Probe(deadline, read_blocked=read_blocked, bootstrap=bootstrap)
-            result.append(_scan(api, Path(home), root, probe, collect))
+            skipped = project_requested and not _project_available(probe, root)
+            result.append(_scan(api, Path(home), None if skipped else root, probe, collect, skipped))
         except Exception:
             result.append("Could not finish the local review. No files changed.")
         finally:

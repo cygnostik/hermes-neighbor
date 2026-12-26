@@ -129,6 +129,67 @@ class SemanticReviewTests(unittest.TestCase):
         self.model.assert_called_once()
         self.assertEqual(self.packet(), ["Write files", "Do not write files"])
 
+    def test_denied_directory_updates_saved_coverage_even_when_passages_are_unchanged(self):
+        self.ctx.cwd = str(self.root)
+        self.load()
+        self.assertNotIn("Partial coverage", self.command())
+        docs = self.root / "docs"
+        docs.mkdir()
+        self.blocked.add(docs)
+        self.assertIn("Partial coverage", self.command())
+        self.assertIn("Partial coverage", self.command("results"))
+        self.blocked.clear()
+        self.assertNotIn("Partial coverage", self.command())
+        self.assertNotIn("Partial coverage", self.command("results"))
+        self.model.assert_called_once()
+
+    def test_unavailable_session_root_is_partial_and_never_falls_back_to_the_configured_project(self):
+        configured = self.root / "configured"
+        configured.mkdir()
+        (configured / "AGENTS.md").write_text("Configured project only.", encoding="utf8")
+        self.load(workspace=str(configured))
+        blocked = self.root / "blocked"
+        blocked.mkdir()
+        (blocked / "AGENTS.md").write_text("Excluded project only.", encoding="utf8")
+        self.blocked.add(blocked)
+        for project in (self.root / "missing", self.memory, "invalid-project", blocked):
+            with self.subTest(project=project):
+                self.ctx.cwd = str(project)
+                local = self.command("review")
+                self.assertIn("Partial review", local)
+                self.assertIn("Project skipped", local)
+                for report in (self.command(), self.command("results")):
+                    self.assertIn("Partial coverage", report)
+                    self.assertIn("Project skipped", report)
+                    self.assertNotIn(str(project), report)
+                self.assertIn("profile only", self.command("results"))
+                self.assertEqual(self.packet(), [FIRST, SECOND])
+
+    def test_missing_project_recovery_updates_cached_reports(self):
+        root = self.root / "absent"
+        engine = self.load("weekly", workspace=str(root))
+        for _ in range(2):
+            self.assertIn("Project skipped", engine.idle_review(None))
+            self.assertIn("Partial coverage", self.command("results"))
+        root.mkdir()
+        engine.idle_review(None)
+        saved = self.command("results")
+        self.assertIn("absent", saved)
+        self.assertNotIn("Project skipped", saved)
+        self.assertNotIn("Partial coverage", saved)
+        self.model.assert_called_once()
+
+    def test_invalid_configured_folder_is_distinct_from_a_profile_only_review(self):
+        engine = self.load("daily", workspace="relative")
+        self.assertIn("Project skipped", engine.idle_review(None))
+        self.assertIn("Project skipped", self.command("results"))
+        self.assertIn("Project skipped", self.command("review"))
+        profile = self.load("daily")
+        profile.idle_review(None)
+        self.assertNotIn("Partial coverage", self.command("results"))
+        self.assertNotIn("Project skipped", self.command())
+        self.assertNotIn("Partial review", self.command("review"))
+
     def test_live_hooks_local_scan_and_manual_mode_idle_do_not_call_model(self):
         engine = self.load()
         engine.before_llm(session_id="current", user_message=FIRST)

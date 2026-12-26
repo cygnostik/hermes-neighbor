@@ -63,7 +63,7 @@ Reviews save progress, batch fingerprints and a report with locations in the pro
 
 Leave **When rules overlap** on **nudge**, turn on **Automatically update clear memory settings** and save. This switch is independent of scheduled reviews.
 
-Turn the switch off to return to suggestions. Hermes keeps its own approval rules. A background memory edit can wait in `/memory pending` for approval.
+Turn the switch off and save to stop automatic updates even before Hermes reloads the plugin. A background review cannot reuse a request from your chat to trigger an automatic update. Hermes keeps its own approval rules. A background memory edit can wait in `/memory pending` for approval.
 
 If memory says `Worker reload timeout: 10s` and you say "Set the Worker reload timeout to 30s," Palimpsest can turn a proposed addition into a patch. Up to four matching copies that differ only in formatting can get the same correction. Hermes collapses identical entries on reload and saves that cleanup on the next write.
 
@@ -73,6 +73,10 @@ Automatic changes require a single proposed addition to `MEMORY.md` or `USER.md`
 
 - **observe** counts likely matches silently. Use `/neighbor` to see totals since the plugin loaded.
 - **off** under **When rules overlap** stops live and scheduled checks. Local review commands remain available. To disable the whole plugin, run `hermes plugins disable neighbor`.
+
+## Changes in 2.2.3
+
+Palimpsest now checks the current session folder and honors saved opt-outs before automatic edits. If a requested project folder is unavailable, reviews check the profile and mark the project as skipped. Missing optional subfolders do not trigger a partial report.
 
 ## Update an existing installation
 

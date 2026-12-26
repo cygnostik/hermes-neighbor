@@ -15,11 +15,10 @@ untrusted files on disk.
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Mapping
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
-import difflib
 import os
 from pathlib import Path
 import re
@@ -576,24 +575,35 @@ def _line_norm(line: str) -> str:
     return " ".join(stripped.split()).casefold()
 
 
-def _diff_lines(old_text: str, new_text: str) -> tuple[list[str], list[str]]:
-    old_lines = [ln for ln in old_text[:MAX_CONTENT].splitlines() if ln.strip()]
-    new_lines = [ln for ln in new_text[:MAX_CONTENT].splitlines() if ln.strip()]
-    old_norms = [_line_norm(ln) for ln in old_lines]
-    new_norms = [_line_norm(ln) for ln in new_lines]
-    matcher = difflib.SequenceMatcher(None, old_norms, new_norms, autojunk=False)
-    removed: list[str] = []
+def _diff_lines(old_text: str, new_text: str, *, untouched: set[int] | None = None) -> tuple[list[str], list[str]]:
+    """Match each unchanged line once, even in repetitive or reordered notes."""
+    remaining = {}
+    positions = defaultdict(deque)
+    for i, line in enumerate(old_text[:MAX_CONTENT].splitlines(), 1):
+        if line.strip():
+            remaining[i] = line
+            positions[_line_norm(line)].append(i)
     added: list[str] = []
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag in ("replace", "delete"):
-            removed.extend(old_lines[i1:i2])
-        if tag in ("replace", "insert"):
-            added.extend(new_lines[j1:j2])
+    for line in new_text[:MAX_CONTENT].splitlines():
+        if not line.strip():
+            continue
+        matches = positions.get(_line_norm(line))
+        if not matches:
+            added.append(line)
+            continue
+        i = matches.popleft()
+        del remaining[i]
+        if untouched is not None:
+            untouched.add(i)
+    removed = list(remaining.values())
     if removed and added:
+        if len(removed) + len(added) > MAX_SECTIONS:
+            return [], []  # Skip large rewrites rather than analyzing thousands of lines.
         rem_stems = [_analyze(ln).stems for ln in removed]
         add_stems = [_analyze(ln).stems for ln in added]
-        filtered_add = [ln for ln, st in zip(added, add_stems) if st and st not in rem_stems]
-        filtered_rem = [ln for ln, st in zip(removed, rem_stems) if st and st not in add_stems]
+        removed_topics, added_topics = set(rem_stems), set(add_stems)
+        filtered_add = [ln for ln, st in zip(added, add_stems) if st and st not in removed_topics]
+        filtered_rem = [ln for ln, st in zip(removed, rem_stems) if st and st not in added_topics]
         return filtered_add, filtered_rem
     return added, removed
 
@@ -905,6 +915,7 @@ class _Probe:
         self.deadline = deadline
         self.entries = 0
         self.headers = 0
+        self.incomplete = False
 
     def alive(self) -> bool:
         return time.perf_counter() < self.deadline
@@ -920,16 +931,20 @@ class _Probe:
         reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
         return bool(attrs and reparse and (attrs & reparse))
 
-    def safe(self, path: str) -> bool:
+    def safe(self, path: str, *, directory: bool = False) -> bool:
         current = Path(path)
         for _ in range(64):
             if not self.alive():
                 return False
             try:
                 st = os.lstat(current)
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
+                # Optional files and folders need not exist.
                 return False
-            if self._is_link_or_reparse(st):
+            except OSError:
+                self.incomplete = True
+                return False
+            if self._is_link_or_reparse(st) or (directory and not stat.S_ISDIR(st.st_mode)):
                 return False
             if current == current.parent:
                 return self.alive()
@@ -967,18 +982,23 @@ class _Probe:
     def children(self, directory: str) -> list:
         if not self.alive() or directory.startswith(("//", "\\\\")):
             return []
-        if not self.safe(directory) or (self.read_blocked and self.read_blocked(directory)):
+        if not self.safe(directory, directory=True):
             return []
         result = []
         try:
+            if self.read_blocked and self.read_blocked(directory):
+                self.incomplete = True
+                return []
             with os.scandir(directory) as entries:
                 for entry in entries:
                     if self.entries >= MAX_ENTRIES or not self.alive():
+                        self.incomplete = True
                         break
                     self.entries += 1
                     if _name_key(entry.name) not in SKIP_DIRS and not entry.is_symlink():
                         result.append(entry)
         except OSError:
+            self.incomplete = True
             return []
         return result
 
@@ -1145,17 +1165,10 @@ class _Probe:
             return None
         if not old_body.strip():
             return self._related_instruction(req, home) if home else None
-        added_lines, removed_lines = _diff_lines(old_body, req.new_content)
+        untouched_lines: set[int] = set()
+        added_lines, removed_lines = _diff_lines(old_body, req.new_content, untouched=untouched_lines)
         if not added_lines or _is_in_place_revision(added_lines, removed_lines):
             return None
-        old_lines = old_body.splitlines()
-        new_lines = req.new_content[:MAX_CONTENT].splitlines()
-        matcher = difflib.SequenceMatcher(
-            None, [_line_norm(ln) for ln in old_lines], [_line_norm(ln) for ln in new_lines], autojunk=False
-        )
-        untouched_lines: set[int] = set()
-        for i, _j, size in matcher.get_matching_blocks():
-            untouched_lines.update(range(i + 1, i + 1 + size))
         if not untouched_lines:
             return None
         is_mem = _name_key(Path(req.path).name) in {"memory.md", "user.md"}
@@ -1195,21 +1208,26 @@ class _Probe:
             sec.start_line, sec.end_line, terms, same_file=True, entry_label=sec.label, conflict=reason,
         )
 
+    def _subdirectories(self, path: str):
+        for entry in self.children(path):
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    yield entry
+            except OSError:
+                self.incomplete = True
+
     def _resolve_skill_roots(self, home: str) -> list[tuple[str, str]]:
         root = os.path.join(home, "skills")
         skills: list[tuple[str, str]] = []
-        for directory in self.children(root):
-            if not directory.is_dir(follow_symlinks=False):
-                continue
+        for directory in self._subdirectories(root):
             direct = os.path.join(directory.path, "SKILL.md")
             if os.path.lexists(direct):
                 skills.append((directory.name, direct))
             else:
-                for sub in self.children(directory.path):
-                    if sub.is_dir(follow_symlinks=False):
-                        cand = os.path.join(sub.path, "SKILL.md")
-                        if os.path.lexists(cand):
-                            skills.append((sub.name, cand))
+                for sub in self._subdirectories(directory.path):
+                    cand = os.path.join(sub.path, "SKILL.md")
+                    if os.path.lexists(cand):
+                        skills.append((sub.name, cand))
         return skills
 
     @staticmethod
@@ -1488,6 +1506,7 @@ class Engine:
         self.home_key = _path_key(clean_home) if clean_home else None
         self.posture = posture if posture in {"observe", "nudge", "off"} else "observe"
         self.workspace = _clean_path(workspace) if workspace else None
+        self.workspace_requested = workspace not in (None, "")
         self.active_home = active_home
         self.local_allowed = local_allowed
         self.automatic = automatic is True and self.posture == "nudge"
@@ -1545,6 +1564,16 @@ class Engine:
             return self.turns.get((key, turn_id))
         return self.states.get(key)
 
+    def _current_cwd(self, supplied=None):
+        """Only a missing folder permits fallback. Never reuse a refused or invalid one."""
+        if not supplied and self.session_cwd:
+            try:
+                supplied = self.session_cwd()
+            except Exception:
+                self._count("errors")
+                return None, False
+        return _clean_path(supplied), not supplied
+
     def finalize(self, **payload):
         key = self._key(payload)
         if key:
@@ -1564,6 +1593,9 @@ class Engine:
                 return None
             fork = self.fork_origin() if self.fork_origin else ""
             turn_id = payload.get("turn_id") or ""
+            # Hermes supplies the current folder through the context on resumed
+            # sessions. The prompt and configured workspace can both be stale.
+            cwd, fallback = self._current_cwd(payload.get("cwd") or payload.get("working_directory"))
             if not self.lock.acquire(timeout=0.005):
                 return None
             try:
@@ -1593,12 +1625,11 @@ class Engine:
                     self.turns[key, turn_id] = state
                 if not fork or not turn_id:
                     self.states[key] = state
-                cwd = payload.get("cwd") or payload.get("working_directory")
-                if cwd:
-                    clean_cwd = _clean_path(cwd)
-                    if clean_cwd:
-                        state.cwd = clean_cwd
-                elif state.cwd is None:
+                if not fallback:
+                    state.cwd = cwd
+                elif self.session_cwd:
+                    state.cwd = self.session_cwds.get(identity) or self.workspace
+                if fallback and state.cwd is None:
                     sys_cwd = _extract_system_cwd(payload.get("conversation_history"))
                     if sys_cwd:
                         state.cwd = sys_cwd
@@ -1876,9 +1907,6 @@ class Engine:
                         ))
         return result
 
-    def _probe(self, requests: list[Request], deadline: float) -> list[tuple[tuple, Neighbor]]:
-        return self._run_probe(lambda probe: probe.find(requests, self.home), deadline) or []
-
     def _run_probe(self, operation, deadline):
         if not self.worker_slot.acquire(blocking=False):
             self._count("busy")
@@ -1907,6 +1935,13 @@ class Engine:
             return None
         return result
 
+    def _automatic_enabled(self):
+        """An opt-out takes effect even before the host reloads the plugin."""
+        return self.automatic and (self.context is None or (
+            self.context.get_config("automatic", False) is True
+            and self.context.get_config("posture", "nudge") == "nudge"
+        ))
+
     def prepare_memory(self, tool_name=None, args=None, **payload):
         """Return an ordinary patch before Hermes checks permissions on the effective call."""
         if not self.automatic or tool_name != "memory" or not isinstance(args, dict):
@@ -1931,10 +1966,17 @@ class Engine:
         name = "MEMORY.md" if target == "memory" else "USER.md"
         path = os.path.join(self.home, "memories", name)
         deadline = time.perf_counter() + HOOK_SECONDS
+
         def plan(probe):
+            # A detached review may share the foreground session without
+            # receiving its own pre_llm_call. It has no direct user request.
+            if self.fork_origin and self.fork_origin():
+                return None
             if not os.path.lexists(path):
                 return None
-            return plan_memory(args, probe.header(path, complete=True), message)
+            effective = plan_memory(args, probe.header(path, complete=True), message)
+            return effective if effective and self._automatic_enabled() else None
+
         effective = self._run_probe(plan, deadline)
         if not effective or time.perf_counter() >= deadline or self._key(payload) != key:
             return None
@@ -1963,21 +2005,33 @@ class Engine:
                 state = self._turn(key, payload)
                 if state is None or state.saturated:
                     return None
-                requests = self._requests(tool_name, args, state)
-                if not requests or _overridden(requests, state):
-                    return None
-                turn_seq = state.turn_seq
-                active_reqs = [req for req in requests if not _req_overridden(req, state)
-                               and not (_pre_probe_ceilings(req, turn_seq) & state.nudged)]
-                if not active_reqs:
-                    return None
-                if state.reads or state.pending_reads:
-                    seen = frozenset(state.reads | state.pending_reads)
-                    active_reqs = [replace(r, seen=seen) for r in active_reqs]
             finally:
                 self.lock.release()
 
-            matches = self._probe(active_reqs, deadline)
+            def search(probe):
+                # Parsing a large patch or a batch of proposals belongs inside
+                # the same single-flight wait budget as reading candidate files.
+                requests = self._requests(tool_name, args, state)
+                if not requests or not probe.alive() or not self.lock.acquire(blocking=False):
+                    return None
+                try:
+                    if self.closed or self._turn(key, payload) is not state or state.saturated:
+                        return None
+                    active = [r for r in requests if not _req_overridden(r, state)
+                              and not (_pre_probe_ceilings(r, state.turn_seq) & state.nudged)]
+                    if not active:
+                        return None
+                    if state.reads or state.pending_reads:
+                        seen = frozenset(state.reads | state.pending_reads)
+                        active = [replace(r, seen=seen) for r in active]
+                finally:
+                    self.lock.release()
+                return active, probe.find(active, self.home)
+
+            result = self._run_probe(search, deadline)
+            if not result:
+                return None
+            active_reqs, matches = result
             if not matches or time.perf_counter() >= deadline or not self.lock.acquire(blocking=False):
                 return None
             try:
@@ -2120,15 +2174,15 @@ class Engine:
     def close(self) -> None:
         self.closed = True
 
-    def _deep(self, cwd, *, scheduled=False):
+    def _deep(self, cwd, *, scheduled=False, project_requested=False):
         import sys
         from .semantic import run_review
 
-        return run_review(self, sys.modules[__name__], cwd, scheduled=scheduled)
+        return run_review(self, sys.modules[__name__], cwd, scheduled=scheduled, project_requested=project_requested)
 
     def idle_review(self, run):
         # A scheduled run has no chat or trusted session working directory.
-        return self._deep(self.workspace, scheduled=True)
+        return self._deep(self.workspace, scheduled=True, project_requested=self.workspace_requested)
 
     def command(self, raw_args="", *, platform="", session_id="", **_kwargs):
         if (platform not in {"cli", "local", "tui", "desktop"} or self.closed
@@ -2145,14 +2199,18 @@ class Engine:
             from .review import review_existing
 
             # Trust the current host scope over prompt history or a previous chat.
-            cwd = _clean_path(self.session_cwd()) if self.session_cwd else None
-            cwd = cwd or self.session_cwds.get(session_id) or self.workspace
+            cwd, fallback = self._current_cwd()
+            # An invalid host path and an intentionally empty scope both normalize to None.
+            project_requested = not fallback or self.workspace_requested
+            if fallback:
+                cwd = self.session_cwds.get(session_id) or self.workspace
             if action == "deep":
-                return self._deep(cwd)
+                return self._deep(cwd, project_requested=project_requested)
             return review_existing(self.home, cwd, api=sys.modules[__name__],
-                                   read_blocked=self.read_blocked, bootstrap=self.bootstrap)
+                                   read_blocked=self.read_blocked, bootstrap=self.bootstrap,
+                                   project_requested=project_requested)
         if not action or action == "status":
-            mode = "automatic memory updates" if self.automatic else self.posture
+            mode = "automatic memory updates" if self._automatic_enabled() else self.posture
             semantic = self.semantic_review
             if semantic in {"weekly", "daily"} and not self.idle_registered:
                 semantic += " (schedule inactive)"

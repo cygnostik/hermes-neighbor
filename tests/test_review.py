@@ -44,6 +44,15 @@ class ReviewTests(unittest.TestCase):
         self.memory.write_text(f"{OLD}\n\u00a7\n{OLD}", encoding="utf8")
         self.assertIn("No likely repeats", self.scan())
 
+    def test_denied_empty_file_is_not_counted_as_read(self):
+        self.memory.touch()
+        report = review.review_existing(
+            self.home, api=plugin, read_blocked=lambda path: Path(path) == self.memory
+        )
+        self.assertIn("Checked 0 files", report)
+        self.assertIn("Partial review", report)
+        self.assertIn("Checked 1 file", self.scan())
+
     def test_hermes_read_policy_runs_in_callers_context_before_open(self):
         policy = ContextVar("blocked_path", default=None)
         self.memory.write_text(OLD, encoding="utf8")
@@ -197,6 +206,123 @@ class ReviewTests(unittest.TestCase):
             )
         self.assertNotIn(folder, [Path(call.args[0]) for call in scanned.call_args_list])
         self.assertIn("No likely repeats", report)
+        self.assertIn("Partial review", report)
+
+    def test_absent_optional_folders_do_not_make_a_review_partial(self):
+        self.memory.write_text(OLD, encoding="utf8")
+        self.assertNotIn("Partial review", self.scan())
+        (self.project / "notes").write_text("An ordinary file.", encoding="utf8")
+        (self.project / "docs").mkdir()
+        self.assertNotIn("Partial review", self.scan())
+
+    def test_unavailable_project_root_reports_only_the_profile_as_checked(self):
+        self.memory.write_text(OLD, encoding="utf8")
+        for workspace in (self.project / "missing", self.memory, "relative", "//remote/share", "bad\x00path"):
+            with self.subTest(workspace=workspace):
+                report = review.review_existing(self.home, workspace, api=plugin)
+                self.assertIn("Checked 1 file in this profile.", report)
+                self.assertIn("Partial review", report)
+                self.assertIn("Project skipped", report)
+                self.assertNotIn(str(workspace), report)
+        for workspace in (None, ""):
+            report = review.review_existing(self.home, workspace, api=plugin)
+            self.assertNotIn("Partial review", report)
+            self.assertNotIn("Project skipped", report)
+
+    def test_denied_or_unreadable_root_skips_all_project_reads(self):
+        self.memory.write_text(OLD, encoding="utf8")
+        (self.project / "AGENTS.md").write_text(NEW, encoding="utf8")
+        original = os.scandir
+
+        def cannot_list(path):
+            if Path(path) == self.project:
+                raise PermissionError("unavailable")
+            return original(path)
+
+        for denied in (True, False):
+            with self.subTest(denied=denied), mock.patch.object(os, "open", wraps=os.open) as opened, \
+                    mock.patch.object(os, "scandir", side_effect=cannot_list) as listed:
+                report = review.review_existing(
+                    self.home, self.project, api=plugin, read_blocked=lambda path: denied and Path(path) == self.project
+                )
+                self.assertIn("Checked 1 file in this profile.", report)
+                self.assertIn("Partial review", report)
+                self.assertIn("Project skipped", report)
+                self.assertEqual([Path(call.args[0]) for call in opened.call_args_list], [self.memory])
+                if denied:
+                    self.assertNotIn(self.project, [Path(call.args[0]) for call in listed.call_args_list])
+
+    def test_linked_project_is_skipped_even_when_bootstrap_checks_are_off(self):
+        self.memory.write_text(OLD, encoding="utf8")
+        linked = self.project.parent / "alias"
+        try:
+            linked.symlink_to(self.project, target_is_directory=True)
+        except OSError as error:
+            if os.name == "nt" and error.winerror == 1314:
+                self.skipTest("No symlink privilege")
+            raise
+        docs = self.project / "docs"
+        docs.mkdir()
+        (docs / "private.md").write_text(NEW, encoding="utf8")
+        report = review.review_existing(self.home, linked, api=plugin, bootstrap=False)
+        self.assertIn("Project skipped", report)
+        self.assertIn("Partial review", report)
+        self.assertNotIn("private.md", report)
+
+    def test_unreadable_folder_does_not_hide_other_folders(self):
+        self.memory.write_text(OLD, encoding="utf8")
+        blocked = self.project / "docs"
+        blocked.mkdir()
+        (blocked / "unavailable.md").write_text(NEW, encoding="utf8")
+        notes = self.project / "notes"
+        notes.mkdir()
+        (notes / "visible.md").write_text(NEW, encoding="utf8")
+        for operation in ("lstat", "scandir"):
+            original = getattr(os, operation)
+
+            def unavailable(path, *args, **kwargs):
+                if Path(path) == blocked:
+                    raise PermissionError("unavailable")
+                return original(path, *args, **kwargs)
+
+            with self.subTest(operation=operation), mock.patch.object(os, operation, unavailable):
+                report = self.scan()
+                self.assertIn("Partial review", report)
+                self.assertIn("Checked 2 files", report)
+                self.assertIn("notes/visible.md", report)
+                self.assertNotIn("unavailable.md", report)
+
+    def test_failed_skill_and_cursor_rule_listings_are_partial(self):
+        self.memory.write_text(OLD, encoding="utf8")
+        for folder in (self.home / "skills", self.project / ".cursor" / "rules"):
+            folder.mkdir(parents=True)
+            with self.subTest(folder=folder):
+                report = review.review_existing(
+                    self.home, self.project, api=plugin, read_blocked=lambda path: Path(path) == folder
+                )
+                self.assertIn("Partial review", report)
+                self.assertIn("Checked 1 file", report)
+
+    def test_listing_budget_only_marks_skipped_entries_partial(self):
+        self.memory.write_text(OLD, encoding="utf8")
+        docs = self.project / "docs"
+        docs.mkdir()
+        with mock.patch.object(plugin, "MAX_ENTRIES", 1):
+            (docs / "first.md").touch()
+            self.assertNotIn("Partial review", self.scan())
+            (docs / "second.md").touch()
+            self.assertIn("Partial review", self.scan())
+
+    def test_unreadable_skill_directory_entry_does_not_abort_review(self):
+        self.memory.write_text(OLD, encoding="utf8")
+        skills = self.home / "skills"
+        unreadable = mock.Mock()
+        unreadable.is_dir.side_effect = PermissionError
+        with mock.patch.object(plugin._Probe, "children",
+                               side_effect=lambda path: [unreadable] if Path(path) == skills else []):
+            report = self.scan()
+        self.assertIn("Partial review", report)
+        self.assertIn("Checked 1 file", report)
 
     def test_skip_linked_instructions(self):
         self.memory.write_text(OLD, encoding="utf8")

@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import threading
 
-from .review import review_existing
+from .review import PROJECT_SKIPPED, review_existing
 
 _SKILL = Path(__file__).parent / "skills" / "rule-review" / "SKILL.md"
 _LOCK = threading.Lock()
@@ -50,7 +50,9 @@ def _enabled(engine, api, scheduled):
         return False
     if (ctx.get_config("bootstrap", True) is True) != engine.bootstrap:
         return False
-    if api._clean_path(ctx.get_config("workspace", "")) != engine.workspace:
+    workspace = ctx.get_config("workspace", "")
+    if (api._clean_path(workspace) != engine.workspace
+            or (workspace not in (None, "")) != engine.workspace_requested):
         return False
     if scheduled:
         if (engine.semantic_review not in ("weekly", "daily") or engine.posture == "off"
@@ -146,6 +148,8 @@ def _validated(parsed, locations):
 
 def _report(record):
     lines = [f"Checked {record['count']} passages by meaning. No rules changed."]
+    if record.get("project_skipped"):
+        lines.append(PROJECT_SKIPPED)
     for kind, a, b in record["findings"]:
         lines.append(f"- {_LABELS[kind]} · {a} and {b}")
     if record["findings"]:
@@ -171,7 +175,7 @@ def last_report(ctx):
     return "No saved review yet. Enable review by meaning and use /neighbor deep."
 
 
-def run_review(engine, api, cwd, *, scheduled):
+def run_review(engine, api, cwd, *, scheduled, project_requested=False):
     if not _LOCK.acquire(blocking=False):
         return "A review by meaning is already running."
     try:
@@ -183,7 +187,7 @@ def run_review(engine, api, cwd, *, scheduled):
             return "This Hermes version lacks a required review feature. Use /neighbor review for a local check."
         scan = {}
         result = review_existing(engine.home, cwd, api=api, read_blocked=engine.read_blocked,
-                                 bootstrap=engine.bootstrap, collect=scan)
+                                 bootstrap=engine.bootstrap, collect=scan, project_requested=project_requested)
         if result != "Ready":
             return result
         rows = list(_rows(scan))
@@ -219,7 +223,9 @@ def run_review(engine, api, cwd, *, scheduled):
                 matches[page[a][0], page[b][0]] = kind
         findings = [[kind, a, b] for (a, b), kind in matches.items()]
         findings.sort(key=lambda p: list(_LABELS).index(p[0]))
-        scope_label = "profile only" if not cwd else "project " + api._safe_display(Path(cwd).name)
+        scope_label = "profile only"
+        if cwd and not scan["project_skipped"]:
+            scope_label = "project " + api._safe_display(Path(cwd).name)
         scope_label = ctx.redact_text(scope_label, force=True)
         for pair in findings[:8]:
             pair[1:] = [ctx.redact_text(path, force=True) for path in pair[1:]]
@@ -227,6 +233,7 @@ def run_review(engine, api, cwd, *, scheduled):
         record = {
             "at": prior.get("at", now) if unchanged else now, "scope": scope_label,
             "more": len(completed) < len(pages), "count": len(compared),
+            "project_skipped": scan["project_skipped"],
             "partial": bool(scan["partial"] or len(compared) < len(rows) or len(pages) > 1 or len(findings) > 8),
             "findings": findings[:8],
         }
@@ -236,6 +243,8 @@ def run_review(engine, api, cwd, *, scheduled):
             return "Review settings changed. Results discarded."
         if state != saved:
             ctx.state.set(_KEY, state)
+        if scheduled and record["project_skipped"]:
+            return f"Partial coverage. {PROJECT_SKIPPED} Use /neighbor results."
         if unchanged and pages:
             return ("Already reviewed. No new model call." if scheduled else
                     "Unchanged batches. No new model call.\n" + _report(record))

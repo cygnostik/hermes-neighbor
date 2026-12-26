@@ -1,5 +1,6 @@
 """Run with Hermes' Python: python -B -m unittest discover -s tests -p test_manifest.py"""
 import importlib.util
+import json
 import os
 from pathlib import Path
 import shutil
@@ -21,7 +22,9 @@ class ManifestTests(unittest.TestCase):
             home = Path(tmp) / "profile"
             plugin = home / "plugins" / "neighbor"
             plugin.mkdir(parents=True)
-            (home / "config.yaml").write_text("plugins:\n  enabled: [neighbor]\n", encoding="utf-8")
+            (home / "config.yaml").write_text(
+                "plugins:\n  enabled: [neighbor]\nmemory:\n  write_approval: true\n", encoding="utf-8"
+            )
             (home / "memories").mkdir()
             (home / "memories" / "MEMORY.md").write_text("Sheer reload timeout: 10s", encoding="utf-8")
             for source in [ROOT / "plugin.yaml", *ROOT.glob("*.py")]:
@@ -94,6 +97,42 @@ def probe():
     assert result.payload["operations"] == [
         {"action": "patch", "old_text": "Sheer reload timeout: 10s", "content": "Sheer reload timeout: 30s"},
     ]
+    # Dispatch the actual middleware output. Without an interactive approver,
+    # Hermes must hold the patch for /memory pending and honor rejection.
+    from approval import write_approval
+    from hermes_cli.write_approval_commands import handle_pending_subcommand
+    from tools.memory_tool import load_on_disk_store
+    from tools.registry import registry
+    from tools.terminal_tool import set_approval_callback
+
+    memory = home / "memories" / "MEMORY.md"
+    original = memory.read_bytes()
+    store = load_on_disk_store()
+    decision = json.loads(registry.dispatch("memory", result.payload, store=store))
+    assert decision.get("staged") is True, decision
+    pending_id = decision["pending_id"]
+    pending = write_approval.get_pending("memory", pending_id)["payload"]
+    assert pending["action"] == "batch" and pending["target"] == "memory"
+    assert pending["operations"] == [{**result.payload["operations"][0], "matched_entry": original.decode()}]
+    assert memory.read_bytes() == original and store.memory_entries == [original.decode()]
+    handle_pending_subcommand("memory", ["reject", pending_id], memory_store=store)
+    assert write_approval.pending_count("memory") == 0
+    assert memory.read_bytes() == original
+
+    set_approval_callback(lambda *args, **kwargs: "deny")
+    try:
+        denied = json.loads(registry.dispatch("memory", result.payload, store=store))
+    finally:
+        set_approval_callback(None)
+    assert denied["success"] is False and "denied" in denied["error"].lower(), denied
+    assert write_approval.pending_count("memory") == 0
+    assert memory.read_bytes() == original and store.memory_entries == [original.decode()]
+
+    # Settings can change before the gateway unloads the old registration.
+    save_plugin_settings("neighbor", plugin, {"automatic": False})
+    assert not apply_tool_request_middleware("memory", args, session_id="local").changed
+    save_plugin_settings("neighbor", plugin, {"automatic": True})
+    assert apply_tool_request_middleware("memory", args, session_id="local").changed
     manager.invoke_hook("on_session_finalize", session_id="local")
     assert not apply_tool_request_middleware("memory", args, session_id="local").changed
     assert (home / "memories" / "MEMORY.md").read_text(encoding="utf-8") == "Sheer reload timeout: 10s"

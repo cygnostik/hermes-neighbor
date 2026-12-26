@@ -55,6 +55,13 @@ class PlannerTests(unittest.TestCase):
             {"action": "patch", "old_text": before, "content": after},
         ])
 
+    def test_leading_article_does_not_hide_a_conflicting_value_or_exception(self):
+        before = "The Sheer reload timeout is 10 seconds."
+        after = "The Sheer reload timeout is 30 seconds."
+        for other in ("Sheer reload timeout: 15s", "Sheer reload timeout: 10s except on weekends"):
+            with self.subTest(other=other):
+                self.assertIsNone(plan_memory(add(after), before + "\n§\n" + other, MESSAGE))
+
     def test_only_equivalent_copies_of_the_same_setting_are_updated(self):
         variation = "Sheer  reload timeout:  10s."
         body = "\r\n§\r\n".join((OLD, "Build frontend first.", variation, OLD))

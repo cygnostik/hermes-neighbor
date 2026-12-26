@@ -176,8 +176,9 @@ class PluginTests(unittest.TestCase):
             with self.subTest(intent=intent):
                 engine = self.make_engine()
                 engine.before_llm(session_id="s1", user_message=intent)
-                with mock.patch.object(engine, "_probe", side_effect=AssertionError("No scan on override")):
+                with mock.patch.object(plugin._Probe, "find") as find:
                     self.assertIsNone(self.write(engine=engine))
+                    find.assert_not_called()
                 engine.close()
 
     def test_ordinary_remember_or_add_note_phrasing_does_not_disable_consolidation(self):
@@ -232,8 +233,9 @@ class PluginTests(unittest.TestCase):
         self.engine.before_llm(session_id="s1", user_message="Create a separate note about Docker cache tuning.")
         for followup in ("go ahead", "continue", "Improve Docker cache tuning.", ""):
             self.engine.before_llm(session_id="s1", user_message=followup)
-            with mock.patch.object(self.engine, "_probe", side_effect=AssertionError("sticky override")):
+            with mock.patch.object(plugin._Probe, "find") as find:
                 self.assertIsNone(self.write())
+                find.assert_not_called()
         self.assertTrue(self.engine.state_for("s1").bypass)
 
         # Unrelated later topic must NOT keep Neighbor permanently dead for the session!
@@ -307,6 +309,39 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.write(engine=engine).get("action"), "block")
         engine.close()
 
+    def test_live_checks_follow_the_session_across_projects_before_configured_workspace(self):
+        project = self.root / "other-project"
+        project.mkdir()
+        current = str(project)
+        engine = self.make_engine(session_cwd=lambda: current)
+        self.addCleanup(engine.close)
+        self.assertIsNone(self.write(engine=engine))
+        current = str(self.docs)
+        engine.before_llm(session_id="s1", user_message="Improve Docker cache tuning.")
+        self.assertIn(str(self.neighbor), self.write(engine=engine)["message"])
+        engine.before_llm(session_id="s1", cwd=str(project), user_message="Improve Docker cache tuning.")
+        self.assertIsNone(self.write(engine=engine))
+
+    def test_unavailable_session_folder_does_not_reuse_the_last_project_or_directive(self):
+        cwd = mock.Mock(return_value=str(self.docs))
+        engine = self.make_engine(workspace="", automatic=True, session_cwd=cwd)
+        self.addCleanup(engine.close)
+        self.put(self.home / "memories" / "MEMORY.md", "Sheer reload timeout: 10s")
+        args = {"target": "memory", "action": "add", "content": "Sheer reload timeout: 30s"}
+        engine.before_llm(session_id="s1", user_message=args["content"])
+        self.assertIsNotNone(engine.prepare_memory("memory", args, session_id="s1"))
+        cwd.side_effect = OSError("Folder unavailable")
+        engine.before_llm(session_id="s1", user_message="Hold off for now.")
+        self.assertIsNone(engine.prepare_memory("memory", args, session_id="s1"))
+        self.assertIsNone(self.write(engine=engine))
+        self.assertIn("in this profile.", engine.command("review", platform="cli", session_id="s1"))
+        cwd.side_effect = None
+        engine.before_llm(session_id="s1", user_message="Improve Docker cache tuning.")
+        self.assertIn(str(self.neighbor), self.write(engine=engine)["message"])
+        cwd.return_value = ""
+        engine.before_llm(session_id="s1", user_message="Improve Docker cache tuning.")
+        self.assertIsNone(self.write(engine=engine))
+
     def test_prompt_session_info_and_system_prompt_header_seed_cwd(self):
         engine = plugin.Engine(str(self.home))
         self.assertEqual(engine.prompt({"session_id": "s-host", "cwd": str(self.docs)}), plugin.CUE)
@@ -330,9 +365,10 @@ class PluginTests(unittest.TestCase):
 
     def test_renamed_document_in_same_folder_cannot_trigger_second_pause_on_same_turn(self):
         self.assertEqual(self.write(path="notes-v2.md").get("action"), "block")
-        with mock.patch.object(self.engine, "_probe", side_effect=AssertionError("turn scope already nudged")):
+        with mock.patch.object(plugin._Probe, "find") as find:
             self.assertIsNone(self.write(path="notes-v3.md"))
             self.assertIsNone(self.write(path="./notes-v4.md"))
+            find.assert_not_called()
         self.assertEqual(self.engine.stats["nudges"], 1)
 
     def test_different_unread_neighbor_in_same_folder_still_nudges_on_later_turn(self):
@@ -375,14 +411,14 @@ class PluginTests(unittest.TestCase):
         probing = threading.Event()
         credit_done = threading.Event()
         result = []
-        original = self.engine._probe
+        original = plugin._Probe.find
 
-        def held_probe(requests, deadline):
+        def held_probe(probe, requests, home):
             probing.set()
             self.assertTrue(credit_done.wait(1))
-            return original(requests, deadline)
+            return original(probe, requests, home)
 
-        with mock.patch.object(self.engine, "_probe", held_probe):
+        with mock.patch.object(plugin._Probe, "find", held_probe):
             writer = threading.Thread(target=lambda: result.append(self.write()), daemon=True)
             writer.start()
             try:
@@ -688,6 +724,35 @@ class PluginTests(unittest.TestCase):
             origin.reset(token)
         self.assertEqual(engine.prepare_memory("memory", args, **chat)["args"]["operations"][0]["action"], "patch")
 
+    def test_detached_fork_without_a_turn_start_cannot_reuse_foreground_permission(self):
+        origin = contextvars.ContextVar("origin", default="")
+        engine = self.make_engine(automatic=True, fork_origin=origin.get)
+        self.addCleanup(engine.close)
+        self.put(self.home / "memories" / "MEMORY.md", "Sheer reload timeout: 10s")
+        args = {"target": "memory", "action": "add", "content": "Sheer reload timeout: 30s"}
+        engine.before_llm(session_id="s1", user_message=args["content"])
+        token = origin.set("background_review")
+        try:
+            self.assertIsNone(engine.prepare_memory("memory", args, session_id="s1"))
+        finally:
+            origin.reset(token)
+        self.assertIsNotNone(engine.prepare_memory("memory", args, session_id="s1"))
+
+    def test_saved_opt_out_prevents_rewriting_before_a_plugin_reload(self):
+        settings = {"automatic": True, "posture": "nudge"}
+        ctx = types.SimpleNamespace(get_config=settings.get)
+        engine = self.make_engine(automatic=True, context=ctx)
+        self.addCleanup(engine.close)
+        self.put(self.home / "memories" / "MEMORY.md", "Sheer reload timeout: 10s")
+        args = {"target": "memory", "action": "add", "content": "Sheer reload timeout: 30s"}
+        engine.before_llm(session_id="s1", user_message=args["content"])
+        for changes in ({"automatic": False}, {"posture": "observe"}, {"posture": "off"}):
+            with self.subTest(changes=changes), mock.patch.dict(settings, changes):
+                self.assertIsNone(engine.prepare_memory("memory", args, session_id="s1"))
+                self.assertNotIn("automatic memory updates", engine.command(platform="cli"))
+        self.assertIsNotNone(engine.prepare_memory("memory", args, session_id="s1"))
+        self.assertIn("automatic memory updates", engine.command(platform="cli"))
+
     def test_readonly_prompt_mapping_and_session_cleanup(self):
         info = types.MappingProxyType({"session_id": "local", "cwd": str(self.docs)})
         self.engine.prompt(info)
@@ -973,8 +1038,9 @@ class PluginTests(unittest.TestCase):
 
     def test_off_has_no_scan_state_or_prompt(self):
         engine = self.make_engine(posture="off")
-        with mock.patch.object(engine, "_probe", side_effect=AssertionError("disabled")):
+        with mock.patch.object(plugin._Probe, "find") as find:
             self.assertIsNone(self.write(engine=engine))
+            find.assert_not_called()
         self.assertEqual(engine.states, {})
         self.assertEqual(engine.prompt(), "")
         engine.close()
@@ -1008,9 +1074,10 @@ class PluginTests(unittest.TestCase):
         engine = self.make_engine(active_home=active.get)
         token = active.set(str(self.root / "profile-b"))
         try:
-            with mock.patch.object(engine, "_probe", side_effect=AssertionError("foreign profile")):
+            with mock.patch.object(plugin._Probe, "find") as find:
                 self.assertIsNone(self.write(engine=engine))
                 self.assertEqual(engine.prompt(), "")
+                find.assert_not_called()
         finally:
             active.reset(token)
         self.assertEqual(self.write(engine=engine).get("action"), "block")
@@ -1021,8 +1088,9 @@ class PluginTests(unittest.TestCase):
 
     def test_hosted_scope_does_not_read_this_hosts_files(self):
         engine = self.make_engine(local_allowed=lambda: False)
-        with mock.patch.object(engine, "_probe", side_effect=AssertionError("hosted")):
+        with mock.patch.object(plugin._Probe, "find") as find:
             self.assertIsNone(self.write(engine=engine))
+            find.assert_not_called()
         self.assertEqual(engine.prompt(), "")
         engine.close()
 
@@ -1083,6 +1151,45 @@ class PluginTests(unittest.TestCase):
         finally:
             self.engine.lock.release()
 
+    def test_request_preparation_obeys_the_same_wait_budget_and_does_not_hold_the_lock(self):
+        release = threading.Event()
+        exited = threading.Event()
+
+        def slow(*args):
+            try:
+                release.wait(0.5)
+                return []
+            finally:
+                exited.set()
+
+        with mock.patch.object(self.engine, "_requests", side_effect=slow):
+            try:
+                start = time.perf_counter()
+                self.assertIsNone(self.write())
+                self.assertLess(time.perf_counter() - start, 0.120)
+                self.assertEqual(self.engine.stats["timeouts"], 1)
+                self.engine.before_llm(session_id="other", user_message="Continue.")
+                self.assertIsNotNone(self.engine.state_for("other"))
+                self.assertIsNone(self.write())
+                self.assertEqual(self.engine.stats["busy"], 1)
+            finally:
+                release.set()
+                self.assertTrue(exited.wait(1))
+
+    def test_repeated_lines_do_not_hide_an_append_or_block_the_hook(self):
+        old = TOPIC + "\n" + "Hold.\n" * 1536
+        self.neighbor.write_text(old, encoding="utf8")
+        start = time.perf_counter()
+        result = self.patch_file(old, old + TOPIC)
+        self.assertLess(time.perf_counter() - start, 0.120)
+        self.assertIn("[same file]", result["message"])
+
+    def test_reordering_existing_lines_is_not_an_append(self):
+        second = "Keep weekly snapshots of the staging volume."
+        self.assertEqual(plugin._diff_lines(TOPIC + "\n" + second, second + "\n" + TOPIC), ([], []))
+        self.assertEqual(plugin._diff_lines(TOPIC + "\n" + second, second + "\n" + TOPIC + "\n" + TOPIC),
+                         ([TOPIC], []))
+
     def test_stalled_filesystem_times_out_and_next_tool_does_not_queue(self):
         entered = threading.Event()
         release = threading.Event()
@@ -1116,7 +1223,7 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(self.engine.stats["nudges"], 0)
 
     def test_unexpected_probe_or_scope_errors_fail_open(self):
-        with mock.patch.object(self.engine, "_probe", side_effect=RuntimeError("unavailable")):
+        with mock.patch.object(plugin._Probe, "find", side_effect=RuntimeError("unavailable")):
             self.assertIsNone(self.write())
         engine = self.make_engine(active_home=lambda: 1 / 0)
         self.assertIsNone(self.write(engine=engine))

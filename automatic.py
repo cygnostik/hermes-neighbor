@@ -125,7 +125,9 @@ def plan_memory(args: dict, body: str, user_message: str) -> dict | None:
     content, proposed = request
 
     label, _, unit = proposed
-    key = label.lower()
+    # As in _directed, an article does not distinguish settings. Check every
+    # possible variant for ambiguity before changing any exact label.
+    key = label.lower().removeprefix("the ")
     prior = None
     patches = []
     # Match Hermes's whole-entry boundaries and its on-load exact deduplication.
